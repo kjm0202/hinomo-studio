@@ -19,13 +19,13 @@ $engineIds = @(
 )
 $engineFiles = @(
     'engines/watermark-lama/uv.lock',
-    'engines/sdk/hinomo_ipc.py', 'engines/sdk/seedvr2_runner.py',
+    'engines/sdk/hinomo_device.py', 'engines/sdk/hinomo_ipc.py', 'engines/sdk/seedvr2_runner.py',
     'engines/sdk/upscale_weights.json', 'engines/sdk/watermark_detect.py'
 )
 foreach ($id in $engineIds) {
     $engineFiles += "engines/$id/entrypoint.py", "engines/$id/pyproject.toml"
 }
-$excluded = '(?i)(^|/)(__pycache__|\.venv)(/|$)|\.(pyc|pdb|ckpt|safetensors|gguf|pth|pt|onnx|engine)$|^engines/sdk/test_watermark_detect\.py$'
+$excluded = '(?i)(^|/)(__pycache__|\.venv)(/|$)|\.(pyc|pdb|ckpt|safetensors|gguf|pth|pt|onnx|engine)$|^engines/sdk/test_(watermark_detect|hinomo_device)\.py$'
 
 function Assert-ExitCode([string]$command) {
     if ($LASTEXITCODE -ne 0) {
@@ -72,7 +72,7 @@ function Assert-Package([string]$folder) {
         $_.FullName.Substring($folder.Length + 1).Replace('\', '/')
     })
     Assert-FileList $paths (@($exeName) + $documents + $engineFiles)
-    if ($files.Count -ne 33) { throw 'Expected 33 files' }
+    if ($files.Count -ne 34) { throw 'Expected 34 files' }
     Write-Host "Package: $($files.Count) files, 11 engines, 0 excluded"
     Assert-NoPaths (Join-Path $folder $exeName)
 }
@@ -118,7 +118,7 @@ try {
     $repository = [IO.Directory]::GetParent($common).FullName
     $tracked = git ls-files engines
     Assert-ExitCode 'git ls-files'
-    $trackedEngines = @($tracked | Where-Object { $_ -cne 'engines/sdk/test_watermark_detect.py' })
+    $trackedEngines = @($tracked | Where-Object { $_ -cnotin @('engines/sdk/test_watermark_detect.py', 'engines/sdk/test_hinomo_device.py') })
     Assert-FileList $trackedEngines $engineFiles
     Push-Location -LiteralPath $desktop
     try {
