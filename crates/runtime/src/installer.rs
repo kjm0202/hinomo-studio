@@ -1519,17 +1519,60 @@ impl EngineInstaller {
                         }
                         run_uv(uv, "pip install", &rest_args, &environment).await?;
                     }
-                    let rocm_nodeps: Vec<String> = options
-                        .no_deps_packages
-                        .into_iter()
-                        .filter(|pkg| {
-                            !is_nvidia_only_package(pkg)
-                                && !matches!(
-                                    dependency_package_name(pkg).as_str(),
-                                    "torch" | "torchvision" | "torchaudio"
-                                )
-                        })
+                    let mut seen_nodeps_torch: std::collections::BTreeSet<String> = torch_specs
+                        .iter()
+                        .map(|s| dependency_package_name(s))
                         .collect();
+                    let extra = sanitize_gfx_arch(Some(gfx_arch));
+                    let mut rocm_torch_nodeps: Vec<String> = Vec::new();
+                    let mut rocm_nodeps: Vec<String> = Vec::new();
+                    for pkg in options.no_deps_packages {
+                        if is_nvidia_only_package(&pkg) {
+                            continue;
+                        }
+                        let name = dependency_package_name(&pkg);
+                        let rewritten = match name.as_str() {
+                            "torch" => Some(format!("torch[device-{extra}]=={ROCM_TORCH_VERSION}")),
+                            "torchvision" => Some(format!(
+                                "torchvision[device-{extra}]=={ROCM_TORCHVISION_VERSION}"
+                            )),
+                            "torchaudio" => Some(format!("torchaudio=={ROCM_TORCHAUDIO_VERSION}")),
+                            _ => None,
+                        };
+                        if let Some(spec) = rewritten {
+                            if seen_nodeps_torch.insert(name) {
+                                rocm_torch_nodeps.push(spec);
+                            }
+                        } else {
+                            rocm_nodeps.push(pkg);
+                        }
+                    }
+                    if !rocm_torch_nodeps.is_empty() {
+                        let mut torch_nodeps_args: Vec<OsString> = vec![
+                            "pip".into(),
+                            "install".into(),
+                            "--python".into(),
+                            python.as_os_str().into(),
+                            "--no-deps".into(),
+                            "--prerelease=allow".into(),
+                            "--index-url".into(),
+                            index_url.into(),
+                            "--extra-index-url".into(),
+                            "https://pypi.org/simple".into(),
+                            "--index-strategy".into(),
+                            "unsafe-best-match".into(),
+                        ];
+                        for spec in rocm_torch_nodeps {
+                            torch_nodeps_args.push(spec.into());
+                        }
+                        run_uv(
+                            uv,
+                            "pip install rocm torch --no-deps",
+                            &torch_nodeps_args,
+                            &environment,
+                        )
+                        .await?;
+                    }
                     if !rocm_nodeps.is_empty() {
                         let mut nodeps_args: Vec<OsString> = vec![
                             "pip".into(),
@@ -3072,9 +3115,20 @@ no_deps_packages = [
             .iter()
             .any(|s| s == &format!("torchvision[device-gfx1030]=={ROCM_TORCHVISION_VERSION}")));
 
+        let rocm_nodeps_call = all_args
+            .iter()
+            .find(|a| a.iter().any(|s| s == "--no-deps") && a.iter().any(|s| s == "--index-url"))
+            .expect("expected ROCm torch --no-deps install call");
+        assert!(rocm_nodeps_call
+            .windows(2)
+            .any(|p| p == ["--index-url", DEFAULT_ROCM_NIGHTLY_INDEX]));
+        assert!(rocm_nodeps_call
+            .iter()
+            .any(|s| s == &format!("torchaudio=={ROCM_TORCHAUDIO_VERSION}")));
+
         let nodeps_call = all_args
             .iter()
-            .find(|a| a.iter().any(|s| s == "--no-deps"))
+            .find(|a| a.iter().any(|s| s == "--no-deps") && !a.iter().any(|s| s == "--index-url"))
             .expect("expected filtered --no-deps call");
         assert!(nodeps_call.iter().any(|s| s == "psutil"));
         assert!(!nodeps_call.iter().any(|s| s.contains("tensorrt")));
@@ -3093,5 +3147,95 @@ no_deps_packages = [
             vec![format!("torch[device-gfx1030]=={ROCM_TORCH_VERSION}")]
         );
         assert_eq!(other, vec!["numpy>=2.0"]);
+    }
+
+    #[tokio::test]
+    async fn rocm_kukkiri_ltx_provisioning_installs_rocm_torchaudio_nodeps() {
+        let fixture = fixture(true);
+        let engine_dir = fixture.engines_root().join("mosaic-kukkiri-kiyo-ltx-v12");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::write(
+            engine_dir.join("pyproject.toml"),
+            r#"
+[project]
+name = "hinomo-mosaic-kukkiri-kiyo-ltx-v12"
+version = "0.1.0"
+dependencies = [
+    "torch==2.14.0+cu130",
+    "torchvision==0.29.0+cu130",
+    "PyNvVideoCodec>=2.0",
+    "triton-windows; sys_platform == 'win32'",
+]
+[tool.hinomo]
+no_deps_packages = [
+    "torch-tensorrt==2.14.0+cu130",
+    "dllist",
+    "psutil",
+    "torchaudio==2.11.0+cu130",
+    "cloudpickle",
+    "ltx-core @ https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip#subdirectory=packages/ltx-core",
+    "ltx-pipelines @ https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip#subdirectory=packages/ltx-pipelines",
+    "kukkiri @ https://github.com/treehog2/kukkiri/archive/8de1e03af4b005162c5c0f008a30e6b18962df8f.zip",
+]
+"#,
+        )
+        .unwrap();
+        let installer = fixture
+            .installer
+            .with_compute_backend(ComputeBackend::Rocm {
+                gfx_arch: "gfx1030".into(),
+                index_url: DEFAULT_ROCM_NIGHTLY_INDEX.into(),
+            });
+        let status = installer
+            .install("mosaic-kukkiri-kiyo-ltx-v12", true, |_| {})
+            .await
+            .unwrap();
+        assert!(status.installed);
+
+        let log_text =
+            fs::read_to_string(fixture.root.path().join("fake-uv").join("calls.log")).unwrap();
+        let all_args: Vec<Vec<String>> = log_text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .map(|c| {
+                c["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect();
+
+        let rocm_nodeps = all_args
+            .iter()
+            .find(|a| a.iter().any(|s| s == "--no-deps") && a.iter().any(|s| s == "--index-url"))
+            .expect("expected ROCm torchaudio --no-deps call");
+        assert!(rocm_nodeps
+            .windows(2)
+            .any(|p| p == ["--index-url", DEFAULT_ROCM_NIGHTLY_INDEX]));
+        assert!(rocm_nodeps
+            .iter()
+            .any(|s| s == &format!("torchaudio=={ROCM_TORCHAUDIO_VERSION}")));
+
+        let plain_nodeps = all_args
+            .iter()
+            .find(|a| a.iter().any(|s| s == "--no-deps") && !a.iter().any(|s| s == "--index-url"))
+            .expect("expected plain --no-deps call");
+        for expected in ["dllist", "psutil", "cloudpickle"] {
+            assert!(plain_nodeps.iter().any(|s| s == expected), "{expected}");
+        }
+        for pkg in ["ltx-core @", "ltx-pipelines @", "kukkiri @"] {
+            assert!(
+                plain_nodeps.iter().any(|s| s.starts_with(pkg)),
+                "missing {pkg}"
+            );
+        }
+        assert!(!all_args
+            .iter()
+            .flatten()
+            .any(|s| s.contains("torch-tensorrt")
+                || s.contains("PyNvVideoCodec")
+                || s.contains("triton-windows")));
     }
 }

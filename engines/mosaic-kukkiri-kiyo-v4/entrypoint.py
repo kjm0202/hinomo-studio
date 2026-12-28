@@ -343,9 +343,14 @@ def _cli_progress(line, frames, previous):
 def run_kukkiri_cli(session, request, modules):
     av, _, _ = modules
     if importlib.util.find_spec("kukkiri") is None:
-        if request["device"] == "rocm":
-            raise EngineFailure("UNSUPPORTED", "kukkiri requires NVIDIA NVDEC/TensorRT and is unavailable on ROCm")
         raise EngineFailure("MODEL_MISSING", "kukkiri package is not installed in the Engine environment")
+    if request["device"] in ("auto", "cuda", "rocm"):
+        try:
+            from kukkiri.device import use_discrete_amd_gpu
+
+            use_discrete_amd_gpu()
+        except Exception:
+            pass
     if request["device"] in ("cuda", "rocm"):
         try:
             import torch
@@ -353,8 +358,6 @@ def run_kukkiri_cli(session, request, modules):
             raise EngineFailure("UNSUPPORTED", "torch is not installed in the Engine environment") from error
         if not torch.cuda.is_available():
             raise EngineFailure("UNSUPPORTED", "CUDA/ROCm was requested but is not available")
-        if hinomo_device.is_rocm(torch) and importlib.util.find_spec("PyNvVideoCodec") is None:
-            raise EngineFailure("UNSUPPORTED", "kukkiri requires NVIDIA NVDEC/TensorRT and is unavailable on ROCm")
 
     output = request["output"]
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -382,7 +385,7 @@ def run_kukkiri_cli(session, request, modules):
             "--model",
             request["model"],
             "--sensitivity",
-            request["sensitivity"],
+            "normal" if request["sensitivity"] == "medium" else request["sensitivity"],
         ]
         if request["skip_check"]:
             command.append("--skip-check")
@@ -394,6 +397,7 @@ def run_kukkiri_cli(session, request, modules):
         tail = collections.deque(maxlen=64)
         proc = subprocess.Popen(
             command,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
