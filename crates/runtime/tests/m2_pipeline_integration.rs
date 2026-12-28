@@ -172,10 +172,10 @@ async fn lama_ffv1_to_nvenc_with_clip_range_audio_and_private_mode() {
         .submit_with_options(
             private_req,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec: NvencCodec::Hevc,
-                    media_tools: MediaTools::default(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(
+                    NvencCodec::Hevc,
+                    MediaTools::default(),
+                )),
                 progress: Some(progress_tx),
             },
         )
@@ -225,10 +225,10 @@ async fn lama_ffv1_to_nvenc_with_clip_range_audio_and_private_mode() {
         .submit_with_options(
             normal_req,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec: NvencCodec::Hevc,
-                    media_tools: MediaTools::default(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(
+                    NvencCodec::Hevc,
+                    MediaTools::default(),
+                )),
                 progress: None,
             },
         )

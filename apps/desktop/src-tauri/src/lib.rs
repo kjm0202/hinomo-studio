@@ -515,7 +515,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=160x120:rate=24",
+                "testsrc2=size=320x240:rate=24",
                 "-f",
                 "lavfi",
                 "-i",

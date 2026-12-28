@@ -3,7 +3,9 @@ param(
     [string]$OutputDir = 'dist/verification',
     [switch]$DryRun,
     [switch]$RunRealLama,
+    [switch]$RunRealLamaRocm,
     [switch]$RunNvencSuite,
+    [switch]$RunAmfSuite,
     [switch]$ListNvencTests,
     [switch]$KeepRawLog
 )
@@ -11,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-if (@($DryRun, $RunRealLama, $RunNvencSuite, $ListNvencTests | Where-Object { $_ }).Count -gt 1) {
+if (@($DryRun, $RunRealLama, $RunRealLamaRocm, $RunNvencSuite, $RunAmfSuite, $ListNvencTests | Where-Object { $_ }).Count -gt 1) {
     throw 'Choose only one verification mode.'
 }
 
@@ -207,8 +209,8 @@ function Read-LamaLog([string]$Log, $Scenario) {
     if ($evidence.exit_code -ne 0 -or $Log -match 'test result: FAILED') {
         $Scenario.status = 'failed'
         $Scenario.notes = 'Cargo test failed.'
-    } elseif ($Log -notmatch '(?m)^test m2_wave3_real_lama_cuda_vertical_e2e \.\.\. ok\s*$' -or
-        $Log -notmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out') {
+    } elseif ($Log -notmatch '(?m)^test m2_wave3_real_lama_(cuda|rocm)_vertical_e2e \.\.\. ok\s*$' -or
+        $Log -notmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;') {
         $Scenario.notes = 'Expected one executed test.'
     } elseif (!$Scenario.cuda_used -or !$evidence.Contains('install') -or
         !$evidence.Contains('preview') -or !$evidence.Contains('full_job') -or
@@ -217,7 +219,7 @@ function Read-LamaLog([string]$Log, $Scenario) {
         $Scenario.notes = 'Incomplete or inconsistent E2E evidence.'
     } else {
         $Scenario.status = 'passed'
-        $Scenario.notes = 'LaMa CUDA E2E completed.'
+        $Scenario.notes = 'LaMa GPU E2E completed.'
     }
 }
 
@@ -231,6 +233,8 @@ $environment = [ordered]@{
     gpu_name = $null
     gpu_vram_total_mb = $null
     gpu_driver = $null
+    gpu_arch = $null
+    rocm_used = $false
     ffmpeg_version = Get-Version 'ffmpeg' '-version' 'ffmpeg version ([^\s]+)'
     rustc_version = Get-Version 'rustc' '--version' 'rustc ([^\s]+)'
     python_version = Get-Version $python '--version' 'Python ([^\s]+)'
@@ -241,6 +245,22 @@ if ($null -ne $gpu -and $gpu.exit_code -eq 0 -and
     $environment.gpu_name = Sanitize-Text $Matches[1].Trim()
     $environment.gpu_vram_total_mb = [int]$Matches[2]
     $environment.gpu_driver = $Matches[3]
+} else {
+    $hipInfo = Invoke-Native 'hipInfo' ''
+    if ($null -ne $hipInfo -and $hipInfo.exit_code -eq 0) {
+        $blocks = $hipInfo.text -split '(?m)^-{10,}\s*$'
+        foreach ($block in $blocks) {
+            if ($block -match 'isIntegrated:\s*0' -and $block -match 'Name:\s*(.+)') {
+                $environment.gpu_name = Sanitize-Text $Matches[1].Trim()
+                $environment.rocm_used = $true
+                if ($block -match 'gcnArchName:\s*([^\s:]+)') { $environment.gpu_arch = $Matches[1].Trim() }
+                if ($block -match 'totalGlobalMem:\s*([\d.]+)\s*GB') {
+                    $environment.gpu_vram_total_mb = [int][math]::Round([double]$Matches[1] * 1024)
+                }
+                break
+            }
+        }
+    }
 }
 $tools = [ordered]@{
     cargo = Get-Version 'cargo' '--version' 'cargo ([^\s]+)'
@@ -265,6 +285,49 @@ $scenario = [ordered]@{
 $rawLog = $null
 if ($DryRun) {
     $scenario.skip_reason = 'dry-run requested'
+} elseif ($RunAmfSuite) {
+    $scenario.id = 'amf_hardware'
+    $scenario.category = 'amf_hardware'
+    $scenario.engine_id = $null
+    $scenario.model_version = $null
+    $scenario.skip_reason = $null
+    $scenario.status = 'failed'
+    $scenario.notes = 'Cargo could not be started or captured.'
+    $env:HINOMO_ENCODER_BACKEND = 'amf'
+    $env:HINOMO_STRICT_AMF = '1'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $test = Invoke-Native 'cargo' 'test -p hinomo-media --locked --test ffmpeg_roundtrip -- --nocapture'
+    $scenario.duration_sec = [math]::Round($timer.Elapsed.TotalSeconds, 3)
+    if ($null -ne $test) {
+        $rawLog = $test.text
+        $scenario.evidence.exit_code = $test.exit_code
+        if ($test.exit_code -eq 0) {
+            $scenario.status = 'passed'
+            $scenario.notes = 'AMF (VCE) media roundtrip suite passed.'
+        } else {
+            $scenario.notes = 'AMF (VCE) media roundtrip suite failed.'
+        }
+    }
+} elseif ($RunRealLamaRocm) {
+    $scenario.id = 'm2_wave3_real_lama_rocm_vertical_e2e'
+    $scenario.skip_reason = $null
+    $scenario.status = 'inconclusive'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $test = Invoke-Native 'cargo' 'test -p hinomo-desktop --locked --test m2_e2e_real_lama m2_wave3_real_lama_rocm_vertical_e2e -- --ignored --exact --nocapture'
+    $scenario.duration_sec = [math]::Round($timer.Elapsed.TotalSeconds, 3)
+    if ($null -eq $test) {
+        $scenario.status = 'failed'
+        $scenario.notes = 'Cargo could not be started or captured.'
+    } else {
+        $rawLog = $test.text
+        $scenario.evidence.exit_code = $test.exit_code
+        try {
+            Read-LamaLog $rawLog $scenario
+        } catch {
+            if ($test.exit_code -ne 0) { $scenario.status = 'failed' }
+            $scenario.notes = 'Invalid ROCm E2E log format.'
+        }
+    }
 } elseif ($RunNvencSuite) {
     $scenario.id = 'nvenc_hardware'
     $scenario.category = 'nvenc_hardware'

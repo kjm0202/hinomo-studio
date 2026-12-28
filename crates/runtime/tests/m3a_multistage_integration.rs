@@ -243,10 +243,10 @@ async fn default_three_stage_pipeline_with_clip_range_audio_and_cleanup() {
         .submit_with_options(
             request,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec: NvencCodec::Hevc,
-                    media_tools: MediaTools::default(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(
+                    NvencCodec::Hevc,
+                    MediaTools::default(),
+                )),
                 progress: Some(progress_tx),
             },
         )
@@ -368,10 +368,10 @@ async fn custom_stage_order_executes_in_specified_order() {
         .submit_with_options(
             request,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec: NvencCodec::Hevc,
-                    media_tools: MediaTools::default(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(
+                    NvencCodec::Hevc,
+                    MediaTools::default(),
+                )),
                 progress: Some(progress_tx),
             },
         )
@@ -533,10 +533,10 @@ runpy.run_path({target:?}, run_name="__main__")
         .submit_with_options(
             request,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec: NvencCodec::Hevc,
-                    media_tools: MediaTools::default(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(
+                    NvencCodec::Hevc,
+                    MediaTools::default(),
+                )),
                 progress: None,
             },
         )
@@ -583,10 +583,10 @@ runpy.run_path({target:?}, run_name="__main__")
         .resume_job(
             job_id,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec: NvencCodec::Hevc,
-                    media_tools: MediaTools::default(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(
+                    NvencCodec::Hevc,
+                    MediaTools::default(),
+                )),
                 progress: Some(progress_tx),
             },
         )
@@ -756,10 +756,10 @@ raise SystemExit(module.run(session, module.parse_request(spec)))
         .submit_with_options(
             request,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec: NvencCodec::Hevc,
-                    media_tools: MediaTools::default(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(
+                    NvencCodec::Hevc,
+                    MediaTools::default(),
+                )),
                 progress: None,
             },
         )
@@ -878,10 +878,10 @@ runpy.run_path({target:?}, run_name="__main__")
         .submit_with_options(
             request,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec: NvencCodec::Hevc,
-                    media_tools: MediaTools::default(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(
+                    NvencCodec::Hevc,
+                    MediaTools::default(),
+                )),
                 progress: None,
             },
         )
@@ -902,10 +902,10 @@ runpy.run_path({target:?}, run_name="__main__")
             sched.resume_job(
                 job_id,
                 SubmitOptions {
-                    final_encode: Some(FinalEncodeConfig {
-                        codec: NvencCodec::Hevc,
-                        media_tools: MediaTools::default(),
-                    }),
+                    final_encode: Some(FinalEncodeConfig::new(
+                        NvencCodec::Hevc,
+                        MediaTools::default(),
+                    )),
                     progress: None,
                 },
             )

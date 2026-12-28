@@ -339,10 +339,10 @@ async fn m3b_parallel_remote_local_fallback_dual_srt_and_soft_mux() {
     let handle = scheduler.submit_with_options(
         request,
         SubmitOptions {
-            final_encode: Some(FinalEncodeConfig {
-                codec: NvencCodec::Hevc,
-                media_tools: MediaTools::default(),
-            }),
+            final_encode: Some(FinalEncodeConfig::new(
+                NvencCodec::Hevc,
+                MediaTools::default(),
+            )),
             progress: Some(progress_tx),
         },
     );
@@ -878,10 +878,10 @@ async fn characterization_current_behavior_video_plus_subtitle_resume_preserves_
         .submit_with_options(
             request,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec: NvencCodec::Hevc,
-                    media_tools: MediaTools::default(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(
+                    NvencCodec::Hevc,
+                    MediaTools::default(),
+                )),
                 progress: None,
             },
         )

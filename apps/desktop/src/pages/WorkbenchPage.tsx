@@ -453,13 +453,20 @@ export default function WorkbenchPage({
   const [showAdvancedPanel, setShowAdvancedPanel] = useState(false);
   const hasManualPresetEditsRef = useRef(false);
 
+  const isAmf = hardwareTierInfo?.encoder_backend === "amf";
+  const av1Supported =
+    !hardwareTierInfo?.supported_codecs ||
+    hardwareTierInfo.supported_codecs.includes("av1");
   const codecOptions = useMemo(
     () => [
-      { label: t("codecHevc"), value: "hevc" },
-      { label: t("codecAv1"), value: "av1" },
-      { label: t("codecH264"), value: "h264" },
+      { label: t(isAmf ? "codecHevcAmf" : "codecHevc"), value: "hevc" },
+      {
+        label: `${t(isAmf ? "codecAv1Amf" : "codecAv1")}${av1Supported ? "" : ` ${t("codecAv1Unsupported")}`}`,
+        value: "av1",
+      },
+      { label: t(isAmf ? "codecH264Amf" : "codecH264"), value: "h264" },
     ],
-    [t]
+    [t, isAmf, av1Supported]
   );
 
   const sensitivityOptions = useMemo(
@@ -2170,7 +2177,7 @@ export default function WorkbenchPage({
                                     {hardwareTierInfo && (
                                       <Text type="supporting" color="secondary">
                                         {hardwareTierInfo.detected
-                                          ? `GPU VRAM: ${hardwareTierInfo.total_vram_mb} MiB total · ${hardwareTierInfo.available_vram_mb} MiB free`
+                                          ? `${hardwareTierInfo.gpu_name ? `${hardwareTierInfo.gpu_name} · ` : ""}${hardwareTierInfo.compute_backend === "rocm" ? `ROCm${hardwareTierInfo.gpu_arch ? ` (${hardwareTierInfo.gpu_arch})` : ""} · ` : ""}VRAM: ${hardwareTierInfo.total_vram_mb} MiB total · ${hardwareTierInfo.available_vram_mb} MiB free`
                                           : t("tierMissing")}
                                       </Text>
                                     )}
@@ -2256,12 +2263,12 @@ export default function WorkbenchPage({
                                   <Divider />
 
                                   <Selector
-                                    label={t("codec")} labelTooltip={t("codecHint")}
+                                    label={t(isAmf ? "codecAmf" : "codec")} labelTooltip={t("codecHint")}
                                     value={codec}
                                     onChange={(val) => {
                                       if (
                                         val === "hevc" ||
-                                        val === "av1" ||
+                                        (val === "av1" && av1Supported) ||
                                         val === "h264"
                                       ) {
                                         markManualEdit();
@@ -2278,10 +2285,10 @@ export default function WorkbenchPage({
                                   </MetadataList>
 
                                   <VStack gap={2}>
-                                    <Selector label={t("checkpoint")} labelTooltip={t("checkpointHint")} value={checkpointMode}
+                                    <Selector label={t("checkpoint")} labelTooltip={t(isAmf ? "checkpointHintAmf" : "checkpointHint")} value={checkpointMode}
                                       options={[
                                         { value: "lossless_ffv1", label: t("lossless") },
-                                        { value: "near_lossless_nvenc", label: t("near") },
+                                        { value: "near_lossless_nvenc", label: t(isAmf ? "nearAmf" : "near") },
                                       ]}
                                       onChange={value => persist({
                                         checkpointMode: value === "near_lossless_nvenc" ? value : "lossless_ffv1",
@@ -2963,7 +2970,7 @@ export default function WorkbenchPage({
                                   <List density="compact">
                                     <ListItem
                                       label={t("encode")}
-                                      description={`NVENC ${codec.toUpperCase()} + ${t("finalEncodeDesc")}`}
+                                      description={`${isAmf ? "AMD VCE" : "NVENC"} ${codec.toUpperCase()} + ${t("finalEncodeDesc")}`}
                                       startContent={
                                         <Icon icon={FilmIcon} size="sm" />
                                       }

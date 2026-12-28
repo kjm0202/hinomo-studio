@@ -5,13 +5,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
+import hinomo_device  # noqa: E402
 
 import math  # noqa: E402
 import time  # noqa: E402
 from fractions import Fraction  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
-DEVICES = ("auto", "cuda", "cpu")
+DEVICES = hinomo_device.DEVICES
 DEFAULT_CROP_PADDING = 64
 PROGRESS_INTERVAL_SECONDS = 0.25
 PROGRESS_MESSAGE = "inpaint frames"
@@ -60,7 +61,7 @@ def parse_request(spec):
         _invalid("params.crop_padding must be a non-negative integer")
     device = params.get("device", "auto")
     if device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto, cuda, rocm or cpu")
     dry_run = params.get("dry_run_inpaint", False)
     if type(dry_run) is not bool:
         _invalid("params.dry_run_inpaint must be a boolean")
@@ -76,9 +77,7 @@ def parse_request(spec):
 
 
 def is_out_of_memory(error):
-    torch = sys.modules.get("torch")
-    oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-    return isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+    return hinomo_device.is_gpu_oom(error)
 
 
 def load_modules():
@@ -107,10 +106,10 @@ def build_lama_inpainter(device_choice, numpy):
         import torch
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", "torch is not installed in the Engine environment") from error
-    cuda_available = torch.cuda.is_available()
-    if device_choice == "cuda" and not cuda_available:
-        raise EngineFailure("UNSUPPORTED", "CUDA was requested but is not available")
-    device = "cuda" if device_choice == "cuda" or (device_choice == "auto" and cuda_available) else "cpu"
+    try:
+        device = hinomo_device.select_torch_device(torch, device_choice)
+    except RuntimeError as error:
+        raise EngineFailure("UNSUPPORTED", str(error)) from error
     try:
         from simple_lama_inpainting import SimpleLama
     except ImportError as error:

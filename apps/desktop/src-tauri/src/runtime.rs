@@ -8,13 +8,13 @@ use hinomo_core::{
     },
     job::JobState,
 };
-use hinomo_media::{MediaInfo, MediaTools, NvencCodec};
+use hinomo_media::{MediaInfo, MediaTools, NvencCodec, VideoEncoderBackend};
 use hinomo_runtime::{
     catalog::{EngineCatalog, ResourceKind},
     ffmpeg::{detect_ffmpeg_status, install_managed_ffmpeg, FfmpegInstallProgress, FfmpegStatus},
     installer::{
-        EngineInstallStatus, EngineInstaller, GithubUvProvider, InstallPhase, InstallProgress,
-        UvProvider,
+        ComputeBackend, EngineInstallStatus, EngineInstaller, GithubUvProvider, InstallPhase,
+        InstallProgress, UvProvider,
     },
     keyring::{MemorySecretStore, SecretStore},
     persistence::{SqliteStore, StoredTranslationProfile},
@@ -35,8 +35,8 @@ use hinomo_runtime::{
         SubmitOptions, SubtitleTranslationConfig,
     },
     supervisor::{
-        detect_hardware_tier as runtime_detect_hardware_tier, EngineCommand, GpuMonitor, NvidiaSmi,
-        Supervisor, SupervisorConfig,
+        detect_hardware_tier as runtime_detect_hardware_tier, AutoGpuMonitor, EngineCommand,
+        GpuDeviceInfo, GpuMonitor, GpuVendor, Supervisor, SupervisorConfig,
     },
     translate::{
         OpenAiTransport, SessionApproval, TranslateError, TranslationEndpoint, TranslationRequest,
@@ -169,6 +169,12 @@ pub struct HardwareTierResponse {
     pub total_vram_mb: u64,
     pub available_vram_mb: u64,
     pub recommended_params: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    pub gpu_vendor: GpuVendor,
+    pub gpu_name: Option<String>,
+    pub gpu_arch: Option<String>,
+    pub encoder_backend: VideoEncoderBackend,
+    pub compute_backend: String,
+    pub supported_codecs: Vec<NvencCodec>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -731,6 +737,19 @@ enum PowerState {
     Executing,
 }
 
+fn probe_gpu_info_sync(monitor: Arc<dyn GpuMonitor>) -> Option<GpuDeviceInfo> {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?
+            .block_on(monitor.device_info())
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
 pub struct AppRuntime {
     data_dir: PathBuf,
     engines_dir: PathBuf,
@@ -740,6 +759,10 @@ pub struct AppRuntime {
     secrets: Arc<dyn SecretStore>,
     scheduler: Scheduler,
     gpu_monitor: Arc<dyn GpuMonitor>,
+    encoder_backend: VideoEncoderBackend,
+    compute_backend: ComputeBackend,
+    cached_gpu_info: Mutex<Option<GpuDeviceInfo>>,
+    supported_codecs: Mutex<Option<Vec<NvencCodec>>>,
     ffmpeg_install_lock: Arc<tokio::sync::Mutex<()>>,
     jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
     profile_lock: Mutex<()>,
@@ -770,15 +793,22 @@ impl AppRuntime {
             OpenAiTransport::new(secrets.clone(), Duration::from_secs(60))
                 .map_err(|error| error.to_string())?,
         );
-        Self::new_with_services(
+        let gpu_monitor: Arc<dyn GpuMonitor> = Arc::new(AutoGpuMonitor::default());
+        let initial_gpu_info = probe_gpu_info_sync(gpu_monitor.clone());
+        let compute_backend = ComputeBackend::from_device_info(initial_gpu_info.as_ref());
+        let encoder_backend = media_tools.detect_encoder_backend();
+        Self::new_with_backends(
             data_dir,
             engines_dir,
-            Arc::new(NvidiaSmi::default()),
+            gpu_monitor,
             uv_provider,
             media_tools,
             None,
             secrets,
             transport,
+            initial_gpu_info,
+            compute_backend,
+            encoder_backend,
         )
     }
 
@@ -813,16 +843,50 @@ impl AppRuntime {
         secrets: Arc<dyn SecretStore>,
         translation_transport: Arc<dyn TranslationTransport>,
     ) -> Result<Self, String> {
+        let compute_backend = ComputeBackend::from_device_info(None);
+        let encoder_backend = media_tools.detect_encoder_backend();
+        Self::new_with_backends(
+            data_dir,
+            engines_dir,
+            gpu_monitor,
+            uv_provider,
+            media_tools,
+            engine_command_override,
+            secrets,
+            translation_transport,
+            None,
+            compute_backend,
+            encoder_backend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_backends(
+        data_dir: PathBuf,
+        engines_dir: PathBuf,
+        gpu_monitor: Arc<dyn GpuMonitor>,
+        uv_provider: Arc<dyn UvProvider>,
+        media_tools: MediaTools,
+        engine_command_override: Option<EngineCommand>,
+        secrets: Arc<dyn SecretStore>,
+        translation_transport: Arc<dyn TranslationTransport>,
+        initial_gpu_info: Option<GpuDeviceInfo>,
+        compute_backend: ComputeBackend,
+        encoder_backend: VideoEncoderBackend,
+    ) -> Result<Self, String> {
         let data_dir = std::path::absolute(data_dir).map_err(|error| error.to_string())?;
         fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
         let catalog = EngineCatalog::builtin().map_err(|error| error.to_string())?;
         let installer_catalog = EngineCatalog::builtin().map_err(|error| error.to_string())?;
-        let installer = Arc::new(EngineInstaller::new(
-            data_dir.join("engines-env"),
-            &engines_dir,
-            installer_catalog,
-            uv_provider,
-        ));
+        let installer = Arc::new(
+            EngineInstaller::new(
+                data_dir.join("engines-env"),
+                &engines_dir,
+                installer_catalog,
+                uv_provider,
+            )
+            .with_compute_backend(compute_backend.clone()),
+        );
         let sqlite = Arc::new(
             SqliteStore::open(&data_dir.join("hinomo.sqlite"))
                 .map_err(|error| error.to_string())?,
@@ -856,6 +920,10 @@ impl AppRuntime {
             secrets,
             scheduler,
             gpu_monitor,
+            encoder_backend,
+            compute_backend,
+            cached_gpu_info: Mutex::new(initial_gpu_info),
+            supported_codecs: Mutex::new(None),
             ffmpeg_install_lock: Arc::new(tokio::sync::Mutex::new(())),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             profile_lock: Mutex::new(()),
@@ -909,10 +977,31 @@ impl AppRuntime {
     }
 
     fn engine_env(&self) -> BTreeMap<OsString, OsString> {
-        let mut vars = BTreeMap::from([(
-            OsString::from("HINOMO_DATA_DIR"),
-            self.data_dir.as_os_str().to_owned(),
-        )]);
+        let mut vars = BTreeMap::from([
+            (
+                OsString::from("HINOMO_DATA_DIR"),
+                self.data_dir.as_os_str().to_owned(),
+            ),
+            (
+                OsString::from("HINOMO_COMPUTE_BACKEND"),
+                OsString::from(self.compute_backend.label()),
+            ),
+        ]);
+        if matches!(self.compute_backend, ComputeBackend::Rocm { .. })
+            && env::var_os("HIP_VISIBLE_DEVICES").is_none()
+        {
+            if let Some(index) = self
+                .cached_gpu_info
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|info| info.hip_device_index))
+            {
+                vars.insert(
+                    OsString::from("HIP_VISIBLE_DEVICES"),
+                    OsString::from(index.to_string()),
+                );
+            }
+        }
         if let Some(bin_dir) = self.current_media_tools().bin_dir() {
             let mut paths = vec![bin_dir.to_path_buf()];
             if let Some(existing) = env::var_os("PATH") {
@@ -923,6 +1012,21 @@ impl AppRuntime {
             }
         }
         vars
+    }
+
+    pub fn compute_backend(&self) -> &ComputeBackend {
+        &self.compute_backend
+    }
+
+    pub fn encoder_backend(&self) -> VideoEncoderBackend {
+        self.encoder_backend
+    }
+
+    pub fn gpu_device_info(&self) -> Option<GpuDeviceInfo> {
+        self.cached_gpu_info
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn resolve_engine_command(&self, engine_id: &str) -> Result<EngineCommand, String> {
@@ -1106,6 +1210,35 @@ impl AppRuntime {
     }
 
     pub async fn detect_hardware_tier(&self) -> HardwareTierResponse {
+        let info = self.gpu_monitor.device_info().await;
+        if let Some(ref dev) = info {
+            if let Ok(mut guard) = self.cached_gpu_info.lock() {
+                *guard = Some(dev.clone());
+            }
+        }
+        let supported_codecs = {
+            let cached = self.supported_codecs.lock().ok().and_then(|g| g.clone());
+            if let Some(codecs) = cached {
+                codecs
+            } else {
+                let tools = self.current_media_tools();
+                let backend = self.encoder_backend;
+                let detected_codecs =
+                    tokio::task::spawn_blocking(move || tools.detect_supported_codecs(backend))
+                        .await
+                        .unwrap_or_else(|_| {
+                            vec![NvencCodec::Hevc, NvencCodec::Av1, NvencCodec::H264]
+                        });
+                if let Ok(mut guard) = self.supported_codecs.lock() {
+                    *guard = Some(detected_codecs.clone());
+                }
+                detected_codecs
+            }
+        };
+        let gpu_vendor = info.as_ref().map_or(GpuVendor::Unknown, |d| d.vendor);
+        let gpu_name = info.as_ref().map(|d| d.name.clone());
+        let gpu_arch = info.as_ref().and_then(|d| d.arch.clone());
+        let compute_backend = self.compute_backend.label().to_owned();
         match runtime_detect_hardware_tier(self.gpu_monitor.as_ref()).await {
             Ok(detected) => HardwareTierResponse {
                 detected: true,
@@ -1115,6 +1248,12 @@ impl AppRuntime {
                 total_vram_mb: detected.total_vram_mb,
                 available_vram_mb: detected.available_vram_mb,
                 recommended_params: preset_map_for_tier(detected.tier),
+                gpu_vendor,
+                gpu_name,
+                gpu_arch,
+                encoder_backend: self.encoder_backend,
+                compute_backend,
+                supported_codecs,
             },
             Err(_) => {
                 let fallback = HardwareTier::Below8Gb;
@@ -1126,6 +1265,12 @@ impl AppRuntime {
                     total_vram_mb: 0,
                     available_vram_mb: 0,
                     recommended_params: preset_map_for_tier(fallback),
+                    gpu_vendor,
+                    gpu_name,
+                    gpu_arch,
+                    encoder_backend: self.encoder_backend,
+                    compute_backend,
+                    supported_codecs,
                 }
             }
         }
@@ -2707,6 +2852,7 @@ impl AppRuntime {
         let options = SubmitOptions {
             final_encode: has_video.then(|| FinalEncodeConfig {
                 codec: input.codec,
+                backend: self.encoder_backend,
                 media_tools: self.current_media_tools(),
             }),
             progress: Some(progress_tx),
@@ -2910,6 +3056,7 @@ impl AppRuntime {
             SubmitOptions {
                 final_encode: Some(FinalEncodeConfig {
                     codec,
+                    backend: self.encoder_backend,
                     media_tools: self.current_media_tools(),
                 }),
                 progress: Some(progress_tx),
@@ -3265,7 +3412,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=160x120:rate=24",
+                "testsrc2=size=320x240:rate=24",
                 "-f",
                 "lavfi",
                 "-i",
@@ -4030,7 +4177,8 @@ mod tests {
 import sys, subprocess
 args = sys.argv[1:]
 assert float(args[args.index("-ss")+1]) == 0.5 and float(args[args.index("-t")+1]) == 1
-args[args.index("h264_nvenc")] = "libx264"
+enc = "h264_nvenc" if "h264_nvenc" in args else "h264_amf"
+args[args.index(enc)] = "libx264"
 sys.exit(subprocess.call(["ffmpeg", *args]))
 "#,
         )
@@ -4332,7 +4480,8 @@ from pathlib import Path
 args = sys.argv[1:]
 assert Path(args[args.index("-ss")+5]).name == "private-original.mkv", args
 assert float(args[args.index("-ss")+1]) == 0.5 and float(args[args.index("-t")+1]) == 1
-args[args.index("hevc_nvenc")] = "libx265"
+enc = "hevc_nvenc" if "hevc_nvenc" in args else "hevc_amf"
+args[args.index(enc)] = "libx265"
 args[-1:-1] = ["-x265-params","pools=1:frame-threads=1:log-level=error"]
 if Path(__file__).with_suffix(".drop").exists():
     args.insert(-1, "-an")
@@ -4882,7 +5031,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
                 ]
             })).unwrap();
             let preview = runtime.run_preview_sample(input).await.unwrap();
-            assert_eq!((preview.width, preview.height), (320, 240));
+            assert_eq!((preview.width, preview.height), (640, 480));
             assert_eq!(preview.frames.len(), 2);
             return;
         }
@@ -4950,7 +5099,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
         assert_eq!(rx.recv().await.unwrap(), "skipped");
         let preview = preview.await.unwrap();
         assert!(recorder.0.lock().unwrap().is_empty());
-        assert_eq!((preview.width, preview.height), (320, 240));
+        assert_eq!((preview.width, preview.height), (640, 480));
         assert_eq!(preview.frames.len(), 2);
         assert_eq!(preview.frames[0].timestamp_ms, 1500);
         for frame in preview.frames {
@@ -5133,7 +5282,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
         let info1 = MediaTools::default()
             .probe(&terminal1.outputs[0].path)
             .unwrap();
-        assert_eq!((info1.width, info1.height), (320, 240));
+        assert_eq!((info1.width, info1.height), (640, 480));
         assert_eq!(info1.audio_codecs, vec!["aac"]);
 
         // 2) Custom 2-stage order: Upscale -> Mosaic (no watermark stage)
@@ -5216,7 +5365,7 @@ sys.exit(subprocess.call(["ffmpeg", *args]))
         let info2 = MediaTools::default()
             .probe(&terminal2.outputs[0].path)
             .unwrap();
-        assert_eq!((info2.width, info2.height), (320, 240));
+        assert_eq!((info2.width, info2.height), (640, 480));
     }
 
     #[tokio::test]
@@ -5482,7 +5631,7 @@ runpy.run_path({target:?}, run_name="__main__")
         let info = MediaTools::default()
             .probe(&terminal.outputs[0].path)
             .unwrap();
-        assert_eq!((info.width, info.height), (320, 240));
+        assert_eq!((info.width, info.height), (640, 480));
         assert_eq!(info.audio_codecs, vec!["aac"]);
 
         let listed_done = runtime.list_jobs().unwrap();
@@ -6178,7 +6327,7 @@ runpy.run_path({target:?}, run_name="__main__")
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=160x120:rate=24",
+                "testsrc2=size=320x240:rate=24",
                 "-f",
                 "lavfi",
                 "-i",
@@ -7411,7 +7560,7 @@ runpy.run_path({target:?}, run_name="__main__")
         let info = MediaTools::default()
             .probe(&terminal.outputs[0].path)
             .unwrap();
-        assert_eq!((info.width, info.height), (320, 240));
+        assert_eq!((info.width, info.height), (640, 480));
         assert_eq!(info.audio_codecs, vec!["aac"]);
     }
 }

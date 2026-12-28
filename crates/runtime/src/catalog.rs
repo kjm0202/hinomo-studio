@@ -5,6 +5,12 @@ use thiserror::Error;
 
 pub const BUILTIN_CATALOG: &str = include_str!("../../../catalog/engines.toml");
 
+fn is_allowed_pytorch_index(url: &str) -> bool {
+    url.starts_with("https://download.pytorch.org/whl/")
+        || url.starts_with("https://nightly.repo.amd.com/rocm/")
+        || url.starts_with("https://stable.repo.amd.com/rocm/")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceKind {
@@ -97,11 +103,7 @@ impl EngineCatalog {
                     "GPU Engines require a positive VRAM limit; I/O Engines require zero",
                 ));
             }
-            if !entry.pytorch_index.is_empty()
-                && !entry
-                    .pytorch_index
-                    .starts_with("https://download.pytorch.org/whl/")
-            {
+            if !entry.pytorch_index.is_empty() && !is_allowed_pytorch_index(&entry.pytorch_index) {
                 return Err(invalid(
                     "PyTorch index must be an official HTTPS wheel index",
                 ));
@@ -437,5 +439,55 @@ default_params = {}
         assert!(io_catalog
             .gpu_requirement("upscale-io", Some(Stage::Upscaling), 1)
             .is_err());
+    }
+
+    #[test]
+    fn allows_official_rocm_https_indexes_and_rejects_untrusted_urls() {
+        for url in [
+            "https://nightly.repo.amd.com/rocm/whl-next/",
+            "https://stable.repo.amd.com/rocm/whl-next/",
+            "https://download.pytorch.org/whl/cu128",
+        ] {
+            let text = format!(
+                r#"
+[[engines]]
+id = "watermark-rocm"
+stage = "watermark_removal"
+display_name = "ROCm test"
+license = "Apache-2.0"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 4096
+pytorch_index = "{url}"
+default_params = {{}}
+"#
+            );
+            assert!(EngineCatalog::parse(&text).is_ok(), "expected ok for {url}");
+        }
+        for bad in [
+            "http://nightly.repo.amd.com/rocm/whl-next/",
+            "https://evil.example.com/rocm/",
+        ] {
+            let text = format!(
+                r#"
+[[engines]]
+id = "watermark-bad"
+stage = "watermark_removal"
+display_name = "Bad test"
+license = "Apache-2.0"
+non_commercial = false
+byob = false
+resource_kind = "gpu"
+min_vram_mb = 4096
+pytorch_index = "{bad}"
+default_params = {{}}
+"#
+            );
+            assert!(matches!(
+                EngineCatalog::parse(&text),
+                Err(CatalogError::Invalid { .. })
+            ));
+        }
     }
 }

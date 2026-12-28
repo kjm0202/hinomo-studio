@@ -25,6 +25,169 @@ const MARKER_FILE: &str = ".hinomo-installed.json";
 const STDERR_TAIL_BYTES: usize = 2048;
 const MAX_UV_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const UV_RELEASE_BASE: &str = "https://github.com/astral-sh/uv/releases/latest/download";
+pub const DEFAULT_ROCM_NIGHTLY_INDEX: &str = "https://nightly.repo.amd.com/rocm/whl-next/";
+const ROCM_TORCH_VERSION: &str = "2.14.0";
+const ROCM_TORCHVISION_VERSION: &str = "0.29.0";
+const ROCM_TORCHAUDIO_VERSION: &str = "2.11.0.3";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ComputeBackend {
+    #[default]
+    Cuda,
+    Rocm {
+        gfx_arch: String,
+        index_url: String,
+    },
+}
+
+fn sanitize_gfx_arch(raw: Option<&str>) -> String {
+    let cleaned = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.split(':')
+                .next()
+                .unwrap_or(s)
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect::<String>()
+        })
+        .filter(|s| s.starts_with("gfx") && s.len() > 3);
+    cleaned.unwrap_or_else(|| "all".to_owned())
+}
+
+impl ComputeBackend {
+    pub fn rocm_nightly(gfx_arch: Option<&str>) -> Self {
+        let env_arch = std::env::var("HINOMO_ROCM_ARCH").ok();
+        let arch = sanitize_gfx_arch(env_arch.as_deref().or(gfx_arch));
+        let index_url = std::env::var("HINOMO_ROCM_INDEX")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| {
+                s.starts_with("https://nightly.repo.amd.com/rocm/")
+                    || s.starts_with("https://stable.repo.amd.com/rocm/")
+            })
+            .unwrap_or_else(|| DEFAULT_ROCM_NIGHTLY_INDEX.to_owned());
+        Self::Rocm {
+            gfx_arch: arch,
+            index_url,
+        }
+    }
+
+    pub fn from_device_info(info: Option<&crate::supervisor::GpuDeviceInfo>) -> Self {
+        if let Ok(override_backend) = std::env::var("HINOMO_COMPUTE_BACKEND") {
+            match override_backend.trim().to_ascii_lowercase().as_str() {
+                "rocm" | "amd" | "hip" => {
+                    return Self::rocm_nightly(info.and_then(|d| d.arch.as_deref()));
+                }
+                "cuda" | "nvidia" => return Self::Cuda,
+                _ => {}
+            }
+        }
+        if let Some(dev) = info {
+            if dev.vendor == crate::supervisor::GpuVendor::Amd {
+                return Self::rocm_nightly(dev.arch.as_deref());
+            }
+        }
+        Self::Cuda
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Rocm { .. } => "rocm",
+        }
+    }
+}
+
+fn dependency_package_name(spec: &str) -> String {
+    let trimmed = spec.trim();
+    let without_marker = trimmed.split(';').next().unwrap_or(trimmed).trim();
+    let name: String = without_marker
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    name.to_ascii_lowercase().replace(['_', '.'], "-")
+}
+
+fn is_nvidia_only_package(spec: &str) -> bool {
+    let name = dependency_package_name(spec);
+    matches!(
+        name.as_str(),
+        "nvidia-cuda-runtime-cu12"
+            | "pynvvideocodec"
+            | "tensorrt-cu13"
+            | "tensorrt"
+            | "torch-tensorrt"
+            | "triton-windows"
+    ) || name.starts_with("nvidia-")
+        || name.starts_with("tensorrt-")
+}
+
+fn parse_project_dependencies(pyproject: &Path) -> Result<Vec<String>, InstallerError> {
+    let document: toml::Value = fs::read_to_string(pyproject)?
+        .parse()
+        .map_err(|_| InstallerError::EngineSourceMissing("pyproject.toml is not valid TOML"))?;
+    let Some(project) = document.get("project").and_then(toml::Value::as_table) else {
+        return Ok(Vec::new());
+    };
+    parse_string_array(
+        project,
+        "dependencies",
+        "project.dependencies must be an array of non-empty strings",
+    )
+}
+
+fn split_rocm_dependencies(deps: &[String], gfx_arch: &str) -> (Vec<String>, Vec<String>) {
+    let extra = sanitize_gfx_arch(Some(gfx_arch));
+    let mut torch_specs = Vec::new();
+    let mut other_specs = Vec::new();
+    let mut saw_torch = false;
+    let mut saw_torchvision = false;
+    let mut saw_torchaudio = false;
+
+    for dep in deps {
+        if is_nvidia_only_package(dep) {
+            continue;
+        }
+        let name = dependency_package_name(dep);
+        match name.as_str() {
+            "torch" => {
+                if !saw_torch {
+                    torch_specs.push(format!("torch[device-{extra}]=={ROCM_TORCH_VERSION}"));
+                    saw_torch = true;
+                }
+            }
+            "torchvision" => {
+                if !saw_torchvision {
+                    torch_specs.push(format!(
+                        "torchvision[device-{extra}]=={ROCM_TORCHVISION_VERSION}"
+                    ));
+                    saw_torchvision = true;
+                }
+            }
+            "torchaudio" => {
+                if !saw_torchaudio {
+                    torch_specs.push(format!("torchaudio=={ROCM_TORCHAUDIO_VERSION}"));
+                    saw_torchaudio = true;
+                }
+            }
+            _ => other_specs.push(dep.clone()),
+        }
+    }
+    (torch_specs, other_specs)
+}
+
+fn is_rocm_torch_constraint_line(line: &str) -> bool {
+    let name = dependency_package_name(line);
+    matches!(
+        name.as_str(),
+        "torch" | "torchvision" | "torchaudio" | "rocm"
+    ) || name.starts_with("rocm-sdk-")
+        || name.starts_with("amd-torch")
+}
 
 #[derive(Debug, Error)]
 pub enum InstallerError {
@@ -912,6 +1075,7 @@ pub struct EngineInstaller {
     catalog: EngineCatalog,
     source_provider: Arc<dyn sources::SourceProvider>,
     uv_provider: Arc<dyn UvProvider>,
+    compute_backend: ComputeBackend,
 }
 
 impl EngineInstaller {
@@ -927,7 +1091,17 @@ impl EngineInstaller {
             catalog,
             source_provider: Arc::new(sources::GithubSource),
             uv_provider,
+            compute_backend: ComputeBackend::Cuda,
         }
+    }
+
+    pub fn with_compute_backend(mut self, backend: ComputeBackend) -> Self {
+        self.compute_backend = backend;
+        self
+    }
+
+    pub fn compute_backend(&self) -> &ComputeBackend {
+        &self.compute_backend
     }
 
     fn envs_root(&self) -> PathBuf {
@@ -1259,7 +1433,134 @@ impl EngineInstaller {
         });
         let index = (!entry.pytorch_index.is_empty()).then_some(entry.pytorch_index.as_str());
         let pyproject = source.join("pyproject.toml");
-        if source.join("uv.lock").is_file() {
+        if let ComputeBackend::Rocm {
+            gfx_arch,
+            index_url,
+        } = &self.compute_backend
+        {
+            if index.is_some() {
+                let options = parse_hinomo_install_options(&pyproject)?;
+                let deps = parse_project_dependencies(&pyproject)?;
+                let (torch_specs, other_specs) = split_rocm_dependencies(&deps, gfx_arch);
+                if !torch_specs.is_empty() {
+                    on_progress(InstallProgress {
+                        phase: InstallPhase::InstallingPackages,
+                        message: format!("installing ROCm PyTorch ({gfx_arch}) from nightly index"),
+                    });
+                    let mut torch_args: Vec<OsString> = vec![
+                        "pip".into(),
+                        "install".into(),
+                        "--python".into(),
+                        python.as_os_str().into(),
+                        "--prerelease=allow".into(),
+                        "--index-url".into(),
+                        index_url.into(),
+                        "--extra-index-url".into(),
+                        "https://pypi.org/simple".into(),
+                        "--index-strategy".into(),
+                        "unsafe-best-match".into(),
+                    ];
+                    for spec in &torch_specs {
+                        torch_args.push(spec.into());
+                    }
+                    run_uv(uv, "pip install rocm torch", &torch_args, &environment).await?;
+                }
+
+                let constraints_file = directory.join(".hinomo-rocm-constraints.txt");
+                let freeze = crate::background_command(uv)
+                    .args([
+                        OsStr::new("pip"),
+                        OsStr::new("freeze"),
+                        OsStr::new("--python"),
+                        python.as_os_str(),
+                    ])
+                    .envs(environment.iter().copied())
+                    .env_remove("VIRTUAL_ENV")
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                let mut constraints = String::new();
+                if freeze.status.success() {
+                    for line in String::from_utf8_lossy(&freeze.stdout).lines() {
+                        let line = line.trim();
+                        if !line.is_empty() && is_rocm_torch_constraint_line(line) {
+                            constraints.push_str(line);
+                            constraints.push('\n');
+                        }
+                    }
+                }
+                if !constraints.is_empty() {
+                    fs::write(&constraints_file, &constraints)?;
+                }
+
+                let req_file = directory.join(".hinomo-rocm-requirements.txt");
+                let install_rest = async {
+                    if !other_specs.is_empty() {
+                        fs::write(&req_file, other_specs.join("\n") + "\n")?;
+                        let mut rest_args: Vec<OsString> = vec![
+                            "pip".into(),
+                            "install".into(),
+                            "--python".into(),
+                            python.as_os_str().into(),
+                            "--prerelease=allow".into(),
+                            "--extra-index-url".into(),
+                            index_url.into(),
+                            "--index-strategy".into(),
+                            "unsafe-best-match".into(),
+                            "-r".into(),
+                            req_file.clone().into_os_string(),
+                        ];
+                        if constraints_file.is_file() {
+                            rest_args.extend([
+                                "--constraint".into(),
+                                constraints_file.clone().into_os_string(),
+                            ]);
+                        }
+                        run_uv(uv, "pip install", &rest_args, &environment).await?;
+                    }
+                    let rocm_nodeps: Vec<String> = options
+                        .no_deps_packages
+                        .into_iter()
+                        .filter(|pkg| {
+                            !is_nvidia_only_package(pkg)
+                                && !matches!(
+                                    dependency_package_name(pkg).as_str(),
+                                    "torch" | "torchvision" | "torchaudio"
+                                )
+                        })
+                        .collect();
+                    if !rocm_nodeps.is_empty() {
+                        let mut nodeps_args: Vec<OsString> = vec![
+                            "pip".into(),
+                            "install".into(),
+                            "--python".into(),
+                            python.as_os_str().into(),
+                            "--no-deps".into(),
+                        ];
+                        for package in rocm_nodeps {
+                            nodeps_args.push(package.into());
+                        }
+                        run_uv(uv, "pip install --no-deps", &nodeps_args, &environment).await?;
+                    }
+                    Ok::<(), InstallerError>(())
+                }
+                .await;
+                let _ = fs::remove_file(&req_file);
+                let _ = fs::remove_file(&constraints_file);
+                install_rest?;
+            } else {
+                let args: Vec<OsString> = vec![
+                    "pip".into(),
+                    "install".into(),
+                    "--python".into(),
+                    python.as_os_str().into(),
+                    "-r".into(),
+                    pyproject.into_os_string(),
+                ];
+                run_uv(uv, "pip install", &args, &environment).await?;
+            }
+        } else if source.join("uv.lock").is_file() {
             let mut args: Vec<OsString> = vec![
                 "sync".into(),
                 "--frozen".into(),
@@ -1335,7 +1636,10 @@ impl EngineInstaller {
                 "environment has no Python interpreter",
             ));
         }
-        if cfg!(windows) && is_kukkiri_engine(&entry.id) {
+        if cfg!(windows)
+            && matches!(self.compute_backend, ComputeBackend::Cuda)
+            && is_kukkiri_engine(&entry.id)
+        {
             apply_kukkiri_windows_cuda_runtime_dll(&venv)?;
         }
         let mut marker = InstallMarker {
@@ -1349,6 +1653,7 @@ impl EngineInstaller {
                 ENGINE_PYTHON,
                 std::env::consts::OS,
                 std::env::consts::ARCH,
+                &self.compute_backend,
                 &entry.pytorch_index,
                 fs::read(source.join("pyproject.toml"))?,
                 read_regular_file(&source.join("uv.lock")),
@@ -2688,5 +2993,105 @@ no_deps_packages = [
         .unwrap();
         assert!(empty.extra_index_urls.is_empty());
         assert!(empty.no_deps_packages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rocm_provisioning_bypasses_lock_rewrites_torch_and_strips_nvidia_deps() {
+        let fixture = fixture(true);
+        fs::write(
+            fixture
+                .engines_root()
+                .join("watermark-lama")
+                .join("pyproject.toml"),
+            r#"
+[project]
+name = "hinomo-watermark-lama-test"
+version = "0.2.0"
+dependencies = [
+    "torch==2.7.1",
+    "torchvision==0.22.1",
+    "simple-lama-inpainting==0.1.0",
+    "nvidia-cuda-runtime-cu12",
+    "PyNvVideoCodec>=2.0",
+    "tensorrt-cu13>=11.3",
+    "triton-windows; sys_platform == 'win32'",
+]
+[tool.hinomo]
+no_deps_packages = [
+    "torch-tensorrt==2.14.0+cu130",
+    "torchaudio==2.11.0+cu130",
+    "psutil",
+]
+"#,
+        )
+        .unwrap();
+        let installer = fixture
+            .installer
+            .with_compute_backend(ComputeBackend::Rocm {
+                gfx_arch: "gfx1030".into(),
+                index_url: DEFAULT_ROCM_NIGHTLY_INDEX.into(),
+            });
+        let status = installer
+            .install("watermark-lama", true, |_| {})
+            .await
+            .unwrap();
+        assert!(status.installed);
+
+        let log_text =
+            fs::read_to_string(fixture.root.path().join("fake-uv").join("calls.log")).unwrap();
+        let calls: Vec<serde_json::Value> = log_text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let all_args: Vec<Vec<String>> = calls
+            .iter()
+            .map(|c| {
+                c["args"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect();
+
+        assert!(!all_args
+            .iter()
+            .any(|a| a.first().map(String::as_str) == Some("sync")));
+        let torch_call = all_args
+            .iter()
+            .find(|a| a.iter().any(|s| s == "--prerelease=allow"))
+            .expect("expected ROCm torch install call");
+        assert!(torch_call
+            .windows(2)
+            .any(|p| p == ["--index-url", DEFAULT_ROCM_NIGHTLY_INDEX]));
+        assert!(torch_call
+            .iter()
+            .any(|s| s == &format!("torch[device-gfx1030]=={ROCM_TORCH_VERSION}")));
+        assert!(torch_call
+            .iter()
+            .any(|s| s == &format!("torchvision[device-gfx1030]=={ROCM_TORCHVISION_VERSION}")));
+
+        let nodeps_call = all_args
+            .iter()
+            .find(|a| a.iter().any(|s| s == "--no-deps"))
+            .expect("expected filtered --no-deps call");
+        assert!(nodeps_call.iter().any(|s| s == "psutil"));
+        assert!(!nodeps_call.iter().any(|s| s.contains("tensorrt")));
+        assert!(!nodeps_call.iter().any(|s| s.contains("torchaudio")));
+
+        let (torch_only, other) = split_rocm_dependencies(
+            &[
+                "torch==2.7.1".into(),
+                "nvidia-cuda-runtime-cu12".into(),
+                "numpy>=2.0".into(),
+            ],
+            "GFX1030:sramecc+",
+        );
+        assert_eq!(
+            torch_only,
+            vec![format!("torch[device-gfx1030]=={ROCM_TORCH_VERSION}")]
+        );
+        assert_eq!(other, vec!["numpy>=2.0"]);
     }
 }

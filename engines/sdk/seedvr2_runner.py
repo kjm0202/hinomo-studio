@@ -9,13 +9,14 @@ import tempfile
 import urllib.request
 from fractions import Fraction
 from pathlib import Path
+import hinomo_device
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
 SCALES = (2, 4)
 PRECISIONS = ("fp8", "bf16", "fp16")
 ATTENTIONS = ("sdpa", "flash_attn")
 COLOR_CORRECTIONS = ("lab", "none")
-DEVICES = ("auto", "cuda", "cpu")
+DEVICES = hinomo_device.DEVICES
 MIN_VAE_TILE = 128
 PROGRESS_MESSAGE = "upscale batch"
 
@@ -110,7 +111,7 @@ def parse_request(spec, defaults):
 
     device = params.get("device", "auto")
     if type(device) is not str or device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto, cuda, rocm or cpu")
 
     return {
         **request,
@@ -126,9 +127,7 @@ def parse_request(spec, defaults):
 
 
 def is_out_of_memory(error):
-    torch = sys.modules.get("torch")
-    oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-    return isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+    return hinomo_device.is_gpu_oom(error)
 
 
 def load_modules():
@@ -311,11 +310,21 @@ def build_seedvr2_batch_upscaler(request, modules, model):
         raise EngineFailure("UNSUPPORTED", f"missing NumZ runtime dependency: {error.name}") from error
 
     if request["device"] == "cpu" or not torch.cuda.is_available():
-        raise EngineFailure("UNSUPPORTED", "NumZ SeedVR2 requires CUDA")
-    if request["precision"] == "bf16" and not torch.cuda.is_bf16_supported():
-        raise EngineFailure("UNSUPPORTED", "CUDA device does not support bf16")
+        raise EngineFailure("UNSUPPORTED", "NumZ SeedVR2 requires CUDA or ROCm")
+    rocm_runtime = hinomo_device.is_rocm(torch)
+    precision_choice = request["precision"]
+    if rocm_runtime and precision_choice == "fp8":
+        precision_choice = "fp16"
+    if precision_choice == "bf16" and not torch.cuda.is_bf16_supported():
+        if rocm_runtime:
+            precision_choice = "fp16"
+        else:
+            raise EngineFailure("UNSUPPORTED", "CUDA device does not support bf16")
 
-    attention = "flash_attn_2" if request["attention"] == "flash_attn" else "sdpa"
+    attention_choice = request["attention"]
+    if rocm_runtime and attention_choice == "flash_attn":
+        attention_choice = "sdpa"
+    attention = "flash_attn_2" if attention_choice == "flash_attn" else "sdpa"
     argv = [
         "inference_cli.py", str(request["source"]),
         "--model_dir", str(model_dir), "--dit_model", dit,

@@ -144,8 +144,10 @@ jobs:
           $deferred = @($names | Where-Object { $_ -cin $nvenc })
           if (Compare-Object $nvenc $deferred -CaseSensitive) { throw 'Stale NVENC test list' }
           $lama = 'm2_wave3_real_lama_cuda_vertical_e2e'
-          if (@($names -ceq $lama).Count -ne 1) { throw 'Expected exactly one real LaMa test in the workspace list' }
-          $expected = @($names | Where-Object { $_ -cnotin $nvenc -and $_ -cne $lama })
+          $lamaRocm = 'm2_wave3_real_lama_rocm_vertical_e2e'
+          if (@($names -ceq $lama).Count -ne 1) { throw 'Expected exactly one real LaMa CUDA test in the workspace list' }
+          if (@($names -ceq $lamaRocm).Count -ne 1) { throw 'Expected exactly one real LaMa ROCm test in the workspace list' }
+          $expected = @($names | Where-Object { $_ -cnotin $nvenc -and $_ -cne $lama -and $_ -cne $lamaRocm })
           $skip = foreach ($name in $nvenc) { '--skip'; $name }
           cargo test --workspace --locked -- --exact --show-output @skip 2>&1 | Tee-Object -FilePath $log
           $testExit = $LASTEXITCODE
@@ -174,7 +176,7 @@ jobs:
             foreach ($name in $nvenc) { "- $name" }
           ) >> $env:GITHUB_STEP_SUMMARY
           if ($testExit -ne 0) { exit $testExit }
-          if ($skips -or $failed -or !$lamaIgnored -or $ignored -ne 1 -or $filtered -ne $nvenc.Count -or
+          if ($skips -or $failed -or !$lamaIgnored -or $ignored -ne 2 -or $filtered -ne $nvenc.Count -or
               $names.Count -ne ($passed + $failed + $ignored + $filtered) -or
               $passed -ne $expected.Count -or $executed.Count -ne $passed -or
               (Compare-Object $expected $executed.ToArray() -CaseSensitive)) {

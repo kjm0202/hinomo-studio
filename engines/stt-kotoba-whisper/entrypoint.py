@@ -5,12 +5,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
+import hinomo_device  # noqa: E402
 
 import json  # noqa: E402
 import math  # noqa: E402
 import tempfile  # noqa: E402
 
-DEVICES = ("auto", "cuda", "cpu")
+DEVICES = hinomo_device.DEVICES
 COMPUTE_TYPES = ("float16", "int8", "int8_float16", "float32", "default")
 DEFAULT_MODEL_ID = "kotoba-tech/kotoba-whisper-v2.0-faster"
 DEFAULT_LANGUAGE = "ja"
@@ -55,7 +56,7 @@ def parse_request(spec):
 
     device = params.get("device", DEFAULT_DEVICE)
     if device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto, cuda, rocm or cpu")
 
     compute_type = params.get("compute_type", DEFAULT_COMPUTE_TYPE)
     if compute_type not in COMPUTE_TYPES:
@@ -235,19 +236,40 @@ def run_faster_whisper(session, request, av, numpy):
 
     duration_ms = probe_duration_ms(av, request["source"], request["clip_range"])
     session.progress(0, max(1, duration_ms), "loading model")
+    device = request["device"]
+    compute_type = request["compute_type"]
+    if device == "rocm":
+        session.emit("warning", message="ROCm/HIP is not supported by CTranslate2; falling back to CPU int8 for Kotoba-Whisper")
+        device = "cpu"
+        compute_type = "int8"
+    elif device == "cpu" and compute_type == "float16":
+        compute_type = "int8"
     try:
         model = WhisperModel(
             request["model_id"],
-            device=request["device"],
-            compute_type=request["compute_type"],
+            device=device,
+            compute_type=compute_type,
         )
     except Exception as error:
         if is_out_of_memory(error):
             raise
         text = str(error).lower()
-        if "cuda" in text or "unsupported" in text or "driver" in text:
-            raise EngineFailure("UNSUPPORTED", f"Kotoba-Whisper device/runtime error: {type(error).__name__}") from error
-        raise EngineFailure("MODEL_MISSING", f"Kotoba-Whisper model could not be loaded: {type(error).__name__}") from error
+        if device in ("cuda", "auto") and ("cuda" in text or "cublas" in text or "driver" in text or "unsupported" in text):
+            session.emit("warning", message="CUDA unavailable for CTranslate2; falling back to CPU int8 for Kotoba-Whisper")
+            device = "cpu"
+            compute_type = "int8"
+            try:
+                model = WhisperModel(
+                    request["model_id"],
+                    device=device,
+                    compute_type=compute_type,
+                )
+            except Exception as fallback_error:
+                if is_out_of_memory(fallback_error):
+                    raise
+                raise EngineFailure("MODEL_MISSING", f"Kotoba-Whisper model could not be loaded: {type(fallback_error).__name__}") from fallback_error
+        else:
+            raise EngineFailure("MODEL_MISSING", f"Kotoba-Whisper model could not be loaded: {type(error).__name__}") from error
 
     audio = extract_mono_audio(av, numpy, request["source"], request["clip_range"])
     if session.cancelled.is_set():

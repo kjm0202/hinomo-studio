@@ -557,10 +557,10 @@ runpy.run_path(r"{}", run_name="__main__")
         .resume_job(
             "job-m4-chain-resume",
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec: NvencCodec::Hevc,
-                    media_tools: MediaTools::default(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(
+                    NvencCodec::Hevc,
+                    MediaTools::default(),
+                )),
                 progress: Some(progress_tx),
             },
         )

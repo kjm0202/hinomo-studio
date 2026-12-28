@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
+import hinomo_device  # noqa: E402
 
 import hashlib  # noqa: E402
 import json  # noqa: E402
@@ -17,7 +18,7 @@ from fractions import Fraction  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
 SCALES = (2, 4)
-DEVICES = ("auto", "cuda", "cpu")
+DEVICES = hinomo_device.DEVICES
 MIN_TILE_SIZE = 64
 MAX_TILE_SIZE = 2048
 DEFAULT_SCALE = 2
@@ -79,7 +80,7 @@ def parse_request(spec):
 
     device = params.get("device", "auto")
     if type(device) is not str or device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto, cuda, rocm or cpu")
 
     model_path = params.get("model_path")
     if model_path is not None:
@@ -111,9 +112,7 @@ def parse_request(spec):
 
 
 def is_out_of_memory(error):
-    torch = sys.modules.get("torch")
-    oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-    return isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+    return hinomo_device.is_gpu_oom(error)
 
 
 def load_modules():
@@ -248,12 +247,10 @@ def build_spandrel_upscaler(request, numpy, weights=None):
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", "torch is not installed in the Engine environment") from error
 
-    cuda_available = torch.cuda.is_available()
-    if request["device"] == "cuda" and not cuda_available:
-        raise EngineFailure("UNSUPPORTED", "CUDA was requested but is not available")
-    torch_device = torch.device(
-        "cuda" if request["device"] == "cuda" or (request["device"] == "auto" and cuda_available) else "cpu"
-    )
+    try:
+        torch_device = torch.device(hinomo_device.select_torch_device(torch, request["device"]))
+    except RuntimeError as error:
+        raise EngineFailure("UNSUPPORTED", str(error)) from error
 
     try:
         import spandrel

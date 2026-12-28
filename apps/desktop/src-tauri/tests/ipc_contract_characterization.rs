@@ -300,7 +300,7 @@ async fn private_ipc_contract_with_software_hevc() {
         fs::write(
             &encoder,
             format!(
-                "@echo off\r\n\"{}\" -c \"import subprocess,sys; a=sys.argv[1:]; a=['libx265' if v=='hevc_nvenc' else v for v in a]; sys.exit(subprocess.call(['ffmpeg',*a]))\" %*\r\n",
+                "@echo off\r\n\"{}\" -c \"import subprocess,sys; a=sys.argv[1:]; a=['libx265' if v in ('hevc_nvenc','hevc_amf') else v for v in a]; sys.exit(subprocess.call(['ffmpeg',*a]))\" %*\r\n",
                 Path::new(&python).display()
             ),
         )
@@ -327,7 +327,7 @@ async fn verify_private_events(configure: impl Fn(&AppRuntime, &Path)) {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=160x120:rate=24",
+                "testsrc2=size=320x240:rate=24",
                 "-t",
                 if cancel { "30" } else { "1" },
                 "-c:v",

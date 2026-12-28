@@ -25,7 +25,7 @@ use hinomo_core::{
         TranslationDecision,
     },
 };
-use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
+use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec, VideoEncoderBackend};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -139,7 +139,19 @@ pub struct JobRequest {
 #[derive(Debug, Clone)]
 pub struct FinalEncodeConfig {
     pub codec: NvencCodec,
+    pub backend: VideoEncoderBackend,
     pub media_tools: MediaTools,
+}
+
+impl FinalEncodeConfig {
+    pub fn new(codec: NvencCodec, media_tools: MediaTools) -> Self {
+        let backend = media_tools.detect_encoder_backend();
+        Self {
+            codec,
+            backend,
+            media_tools,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1041,6 +1053,11 @@ impl SchedulerInner {
                 }),
             )
         } else {
+            let encoder_backend = options
+                .final_encode
+                .as_ref()
+                .map(|cfg| cfg.backend)
+                .unwrap_or(VideoEncoderBackend::Nvenc);
             let video = async {
                 let result = self
                     .run_video(
@@ -1050,6 +1067,7 @@ impl SchedulerInner {
                         &machine,
                         &work_cancel,
                         &video_finished,
+                        encoder_backend,
                         progress_tx.as_ref(),
                     )
                     .await;
@@ -1157,7 +1175,7 @@ impl SchedulerInner {
                             } else {
                                 Some(format!(
                                     "encoding {} with audio passthrough",
-                                    final_encode.codec.encoder()
+                                    final_encode.codec.encoder_for(final_encode.backend)
                                 ))
                             },
                         });
@@ -1362,6 +1380,7 @@ impl SchedulerInner {
         machine: &Machine,
         cancel: &CancellationToken,
         video_finished: &AtomicBool,
+        encoder_backend: VideoEncoderBackend,
         progress: Option<&mpsc::UnboundedSender<JobProgressUpdate>>,
     ) -> VideoResult {
         let mut artifact = None;
@@ -1511,6 +1530,7 @@ impl SchedulerInner {
                                     workspace,
                                     &verified,
                                     &checkpoint_validation,
+                                    encoder_backend,
                                     cancel,
                                 )
                                 .await?;
@@ -1899,17 +1919,15 @@ async fn encode_checkpoint(
     workspace: &Path,
     source: &ValidatedArtifact,
     validation: &ArtifactValidation,
+    backend: VideoEncoderBackend,
     cancel: &CancellationToken,
 ) -> Result<ValidatedArtifact, SchedulerError> {
     let path = workspace.join(format!("checkpoint-{}.mkv", Uuid::new_v4()));
     let mut command = tools
-        .final_encode_command(source.path(), &path, NvencCodec::Hevc)
+        .final_encode_command_with_backend(source.path(), &path, NvencCodec::Hevc, backend)
         .map_err(|_| SchedulerError::InvalidJob)?;
     let end = command.args.len() - 1;
-    command.args.splice(
-        end..end,
-        ["-rc", "constqp", "-qp", "12"].map(OsString::from),
-    );
+    command.args.splice(end..end, backend.near_lossless_args());
     let result = async {
         let mut child = crate::background_command(command.program)
             .args(command.args)
@@ -2021,7 +2039,7 @@ async fn publish_encoded_outputs(
     ));
     let command = match final_encode
         .media_tools
-        .final_encode_with_audio_and_subtitles_command(
+        .final_encode_with_audio_and_subtitles_command_with_backend(
             video.path(),
             source_media,
             clip_range,
@@ -2029,6 +2047,7 @@ async fn publish_encoded_outputs(
             mux_subtitle_lang.as_deref(),
             &destination,
             final_encode.codec,
+            final_encode.backend,
         ) {
         Ok(command) => command,
         Err(_) => {

@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
+import hinomo_device  # noqa: E402
 
 import math  # noqa: E402
 import os  # noqa: E402
@@ -12,7 +13,7 @@ import time  # noqa: E402
 from fractions import Fraction  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
-DEVICES = ("auto", "cuda", "cpu")
+DEVICES = hinomo_device.DEVICES
 DEFAULT_CROP_PADDING = 64
 DEFAULT_CHUNK_FRAMES = 16
 DEFAULT_MAX_IMG_SIZE = 960
@@ -85,7 +86,7 @@ def parse_request(spec):
 
     device = params.get("device", "auto")
     if type(device) is not str or device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto, cuda, rocm or cpu")
 
     model_path = params.get("model_path")
     if model_path is not None:
@@ -113,9 +114,7 @@ def parse_request(spec):
 
 
 def is_out_of_memory(error):
-    torch = sys.modules.get("torch")
-    oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-    return isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+    return hinomo_device.is_gpu_oom(error)
 
 
 def load_modules():
@@ -224,10 +223,10 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
         import torch
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", "torch is not installed in the Engine environment") from error
-    cuda_available = torch.cuda.is_available()
-    if request["device"] == "cuda" and not cuda_available:
-        raise EngineFailure("UNSUPPORTED", "CUDA was requested but is not available")
-    device = "cuda" if request["device"] == "cuda" or (request["device"] == "auto" and cuda_available) else "cpu"
+    try:
+        device = hinomo_device.select_torch_device(torch, request["device"])
+    except RuntimeError as error:
+        raise EngineFailure("UNSUPPORTED", str(error)) from error
 
     try:
         import diffusers  # noqa: F401

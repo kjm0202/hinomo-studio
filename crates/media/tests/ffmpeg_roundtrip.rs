@@ -1,4 +1,4 @@
-use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
+use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec, VideoEncoderBackend};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -123,8 +123,9 @@ fn ffv1_checkpoint_and_nvenc_output_preserve_the_audio_packets() {
     let checkpoint_info = tools
         .verify_artifact(&checkpoint, &expected("ffv1"))
         .unwrap();
+    let backend = tools.detect_encoder_backend();
     tools
-        .final_encode_command(&checkpoint, &output, NvencCodec::Hevc)
+        .final_encode_command_with_backend(&checkpoint, &output, NvencCodec::Hevc, backend)
         .unwrap()
         .output()
         .unwrap();
@@ -140,7 +141,10 @@ fn ffv1_checkpoint_and_nvenc_output_preserve_the_audio_packets() {
     assert!(tools
         .verify_artifact(&dir.0.join("missing.mp4"), &ArtifactExpectation::default())
         .is_err());
-    println!("FFV1 -> HEVC NVENC roundtrip verified; AAC packet SHA-256 preserved");
+    println!(
+        "FFV1 -> HEVC {} roundtrip verified; AAC packet SHA-256 preserved",
+        backend.label()
+    );
 }
 
 #[test]
@@ -201,13 +205,15 @@ fn probe_frame_extraction_and_clip_range_audio_mux_work_end_to_end() {
         .unwrap();
     assert!(processed.status.success());
 
+    let backend = tools.detect_encoder_backend();
     tools
-        .final_encode_with_audio_command(
+        .final_encode_with_audio_command_with_backend(
             &video_only,
             &source,
             Some(range),
             &final_clip,
             NvencCodec::Hevc,
+            backend,
         )
         .unwrap()
         .output()
@@ -304,8 +310,9 @@ fn soft_mux_srt_into_mp4_and_mkv_preserves_audio_and_subtitle_streams() {
     assert_eq!(wav_json["streams"][0]["channels"], 1);
     assert_eq!(wav_json["streams"][0]["codec_name"], "pcm_s16le");
 
+    let backend = tools.detect_encoder_backend();
     tools
-        .final_encode_with_audio_and_subtitles_command(
+        .final_encode_with_audio_and_subtitles_command_with_backend(
             &video_only,
             &source,
             None,
@@ -313,6 +320,7 @@ fn soft_mux_srt_into_mp4_and_mkv_preserves_audio_and_subtitle_streams() {
             Some("ko"),
             &mp4_out,
             NvencCodec::Hevc,
+            backend,
         )
         .unwrap()
         .output()
@@ -323,7 +331,7 @@ fn soft_mux_srt_into_mp4_and_mkv_preserves_audio_and_subtitle_streams() {
     assert_eq!(mp4_info.subtitle_codecs, vec!["mov_text"]);
 
     tools
-        .final_encode_with_audio_and_subtitles_command(
+        .final_encode_with_audio_and_subtitles_command_with_backend(
             &video_only,
             &source,
             None,
@@ -331,6 +339,7 @@ fn soft_mux_srt_into_mp4_and_mkv_preserves_audio_and_subtitle_streams() {
             Some("ko"),
             &mkv_out,
             NvencCodec::Hevc,
+            backend,
         )
         .unwrap()
         .output()
@@ -339,4 +348,98 @@ fn soft_mux_srt_into_mp4_and_mkv_preserves_audio_and_subtitle_streams() {
     assert_eq!(mkv_info.video_codec, "hevc");
     assert_eq!(mkv_info.audio_codecs, vec!["aac"]);
     assert_eq!(mkv_info.subtitle_codecs, vec!["subrip"]);
+}
+
+#[test]
+fn h264_amf_and_hevc_amf_hardware_encode_roundtrip() {
+    if !roundtrip_available() {
+        return;
+    }
+    let tools = MediaTools::default();
+    if !tools.probe_encoder_usable("hevc_amf") {
+        let reason = "hevc_amf encoder unavailable on this host";
+        if std::env::var("HINOMO_STRICT_AMF")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            panic!("HINOMO_STRICT_AMF: {reason}");
+        }
+        eprintln!("SKIP: {reason}");
+        return;
+    }
+    let dir = TestDirectory::new();
+    let source = dir.0.join("source.mkv");
+    let generated = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-n",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000",
+            "-t",
+            "1",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+
+    let source_audio = audio_hash(&source);
+    for (codec, expected_name) in [(NvencCodec::Hevc, "hevc"), (NvencCodec::H264, "h264")] {
+        let output = dir.0.join(format!("out-{expected_name}.mp4"));
+        tools
+            .final_encode_command_with_backend(&source, &output, codec, VideoEncoderBackend::Amf)
+            .unwrap()
+            .output()
+            .unwrap();
+        let info = tools
+            .verify_artifact(
+                &output,
+                &ArtifactExpectation {
+                    dimensions: Some((320, 240)),
+                    video_codec: Some(expected_name.into()),
+                    audio_codecs: Some(vec!["aac".into()]),
+                    duration_ms: Some((1000, 150)),
+                },
+            )
+            .unwrap();
+        assert_eq!(info.video_codec, expected_name);
+        assert_eq!(audio_hash(&output), source_audio);
+    }
+
+    let checkpoint = dir.0.join("checkpoint-amf.mkv");
+    let mut cmd = tools
+        .final_encode_command_with_backend(
+            &source,
+            &checkpoint,
+            NvencCodec::Hevc,
+            VideoEncoderBackend::Amf,
+        )
+        .unwrap();
+    let end = cmd.args.len() - 1;
+    cmd.args
+        .splice(end..end, VideoEncoderBackend::Amf.near_lossless_args());
+    cmd.output().unwrap();
+    let cp_info = tools
+        .verify_artifact(
+            &checkpoint,
+            &ArtifactExpectation {
+                dimensions: Some((320, 240)),
+                video_codec: Some("hevc".into()),
+                audio_codecs: Some(vec!["aac".into()]),
+                duration_ms: Some((1000, 150)),
+            },
+        )
+        .unwrap();
+    assert_eq!(cp_info.video_codec, "hevc");
 }

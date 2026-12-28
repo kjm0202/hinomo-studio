@@ -34,11 +34,33 @@ pub enum RecoveryError {
     Timeout,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GpuDeviceInfo {
+    pub vendor: GpuVendor,
+    pub name: String,
+    pub arch: Option<String>,
+    pub hip_device_index: Option<u32>,
+    pub total_vram_mb: u64,
+    pub available_vram_mb: u64,
+}
+
 #[async_trait]
 pub trait GpuMonitor: Send + Sync {
     async fn available_vram_mb(&self) -> Result<u64, RecoveryError>;
     async fn total_vram_mb(&self) -> Result<u64, RecoveryError> {
         self.available_vram_mb().await
+    }
+    async fn device_info(&self) -> Option<GpuDeviceInfo> {
+        None
     }
 }
 
@@ -111,6 +133,379 @@ impl GpuMonitor for NvidiaSmi {
 
     async fn total_vram_mb(&self) -> Result<u64, RecoveryError> {
         self.query_metric_mb("memory.total").await
+    }
+
+    async fn device_info(&self) -> Option<GpuDeviceInfo> {
+        let output = crate::background_command(&self.executable)
+            .arg(format!("--id={}", self.gpu_index))
+            .args([
+                "--query-gpu=name,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&output.stdout);
+        let parts: Vec<&str> = line.trim().split(',').map(str::trim).collect();
+        if parts.len() < 3 || parts[0].is_empty() {
+            return None;
+        }
+        let total_vram_mb = parts[1].parse().ok()?;
+        let available_vram_mb = parts[2].parse().ok()?;
+        Some(GpuDeviceInfo {
+            vendor: GpuVendor::Nvidia,
+            name: parts[0].to_owned(),
+            arch: None,
+            hip_device_index: None,
+            total_vram_mb,
+            available_vram_mb,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HipDevice {
+    pub index: u32,
+    pub name: String,
+    pub arch: Option<String>,
+    pub is_integrated: bool,
+    pub total_vram_mb: u64,
+    pub free_vram_mb: u64,
+}
+
+fn parse_mem_to_mb(value: &str) -> Option<u64> {
+    let mut parts = value.split_whitespace();
+    let number: f64 = parts.next()?.parse().ok()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let unit = parts.next().unwrap_or("MB").to_ascii_uppercase();
+    let mb = match unit.as_str() {
+        "TB" | "TIB" => number * 1024.0 * 1024.0,
+        "GB" | "GIB" => number * 1024.0,
+        "MB" | "MIB" => number,
+        "KB" | "KIB" => number / 1024.0,
+        "B" | "BYTES" => number / (1024.0 * 1024.0),
+        _ => return None,
+    };
+    Some(mb.round() as u64)
+}
+
+pub(crate) fn parse_hip_info_devices(text: &str) -> Vec<HipDevice> {
+    let mut devices = Vec::new();
+    let mut current: Option<HipDevice> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some((key, val)) = line.split_once(':') {
+            let key = key.trim();
+            let val = val.trim();
+            if let Some(dev) = current.as_mut() {
+                match key {
+                    "Name" if !val.is_empty() => dev.name = val.to_owned(),
+                    "gcnArchName" if !val.is_empty() => {
+                        dev.arch = val.split(':').next().map(str::to_owned);
+                    }
+                    "isIntegrated" => dev.is_integrated = val == "1",
+                    "totalGlobalMem" => {
+                        if let Some(mb) = parse_mem_to_mb(val) {
+                            if dev.total_vram_mb == 0 {
+                                dev.total_vram_mb = mb;
+                            }
+                        }
+                    }
+                    "memInfo.total" => {
+                        if let Some(mb) = parse_mem_to_mb(val) {
+                            dev.total_vram_mb = mb;
+                        }
+                    }
+                    "memInfo.free" => {
+                        if let Some(mb) = parse_mem_to_mb(val) {
+                            dev.free_vram_mb = mb;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("device#") {
+            if let Ok(index) = rest.trim().parse::<u32>() {
+                if let Some(prev) = current.take() {
+                    devices.push(prev);
+                }
+                current = Some(HipDevice {
+                    index,
+                    name: String::new(),
+                    arch: None,
+                    is_integrated: false,
+                    total_vram_mb: 0,
+                    free_vram_mb: 0,
+                });
+            }
+        }
+    }
+    if let Some(last) = current {
+        devices.push(last);
+    }
+    devices
+}
+
+pub(crate) fn select_preferred_hip_device(devices: &[HipDevice]) -> Option<&HipDevice> {
+    devices
+        .iter()
+        .filter(|d| !d.is_integrated && d.total_vram_mb > 0)
+        .max_by_key(|d| d.total_vram_mb)
+        .or_else(|| {
+            devices
+                .iter()
+                .filter(|d| d.total_vram_mb > 0)
+                .max_by_key(|d| d.total_vram_mb)
+        })
+}
+
+pub fn discover_hip_info() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "hipInfo.exe"
+    } else {
+        "hipInfo"
+    };
+    let mut candidates = Vec::new();
+    if let Some(hip_path) = std::env::var_os("HIP_PATH") {
+        candidates.push(PathBuf::from(hip_path).join("bin").join(exe_name));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            candidates.push(
+                PathBuf::from(profile)
+                    .join(".rocm-nightly")
+                    .join("Scripts")
+                    .join(exe_name),
+            );
+        }
+        let rocm_root = Path::new(r"C:\Program Files\AMD\ROCm");
+        if let Ok(entries) = std::fs::read_dir(rocm_root) {
+            let mut versions: Vec<(String, PathBuf)> = entries
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let bin = e.path().join("bin").join(exe_name);
+                    bin.is_file().then_some((name, bin))
+                })
+                .collect();
+            versions.sort_by(|a, b| b.0.cmp(&a.0));
+            candidates.extend(versions.into_iter().map(|(_, path)| path));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/opt/rocm/bin").join(exe_name));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|d| d.join(exe_name)));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub struct RocmGpuMonitor {
+    hip_info: Option<PathBuf>,
+}
+
+impl Default for RocmGpuMonitor {
+    fn default() -> Self {
+        Self {
+            hip_info: discover_hip_info(),
+        }
+    }
+}
+
+impl RocmGpuMonitor {
+    pub fn new(hip_info: Option<PathBuf>) -> Self {
+        Self { hip_info }
+    }
+
+    async fn query_hip_device(&self) -> Option<HipDevice> {
+        let exe = self.hip_info.as_deref()?;
+        let output = crate::background_command(exe)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let devices = parse_hip_info_devices(&text);
+        select_preferred_hip_device(&devices).cloned()
+    }
+
+    async fn query_amd_smi_vram(&self) -> Option<(u64, u64)> {
+        let output = crate::background_command("amd-smi")
+            .args(["static", "--vram", "--json"])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        let total = value
+            .pointer("/gpu_data/0/vram/size/value")
+            .and_then(serde_json::Value::as_u64)?;
+        let free = total;
+        (total > 0).then_some((total, free))
+    }
+
+    pub async fn probe_device_info(&self) -> Option<GpuDeviceInfo> {
+        if let Some(dev) = self.query_hip_device().await {
+            let available = if dev.free_vram_mb > 0 {
+                dev.free_vram_mb
+            } else {
+                dev.total_vram_mb
+            };
+            return Some(GpuDeviceInfo {
+                vendor: GpuVendor::Amd,
+                name: if dev.name.is_empty() {
+                    "AMD Radeon GPU".into()
+                } else {
+                    dev.name
+                },
+                arch: dev.arch,
+                hip_device_index: Some(dev.index),
+                total_vram_mb: dev.total_vram_mb,
+                available_vram_mb: available,
+            });
+        }
+        let (total, free) = self.query_amd_smi_vram().await?;
+        Some(GpuDeviceInfo {
+            vendor: GpuVendor::Amd,
+            name: "AMD Radeon GPU".into(),
+            arch: None,
+            hip_device_index: None,
+            total_vram_mb: total,
+            available_vram_mb: free,
+        })
+    }
+}
+
+#[async_trait]
+impl GpuMonitor for RocmGpuMonitor {
+    async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+        self.probe_device_info()
+            .await
+            .map(|d| d.available_vram_mb)
+            .ok_or(RecoveryError::QueryFailed)
+    }
+
+    async fn total_vram_mb(&self) -> Result<u64, RecoveryError> {
+        self.probe_device_info()
+            .await
+            .map(|d| d.total_vram_mb)
+            .ok_or(RecoveryError::QueryFailed)
+    }
+
+    async fn device_info(&self) -> Option<GpuDeviceInfo> {
+        self.probe_device_info().await
+    }
+}
+
+pub struct AutoGpuMonitor {
+    nvidia: NvidiaSmi,
+    rocm: RocmGpuMonitor,
+    selected: RwLock<Option<GpuVendor>>,
+}
+
+impl Default for AutoGpuMonitor {
+    fn default() -> Self {
+        let initial = std::env::var_os("HINOMO_GPU_VENDOR").and_then(|v| {
+            match v.to_string_lossy().to_ascii_lowercase().as_str() {
+                "amd" | "rocm" => Some(GpuVendor::Amd),
+                "nvidia" | "cuda" => Some(GpuVendor::Nvidia),
+                _ => None,
+            }
+        });
+        Self {
+            nvidia: NvidiaSmi::default(),
+            rocm: RocmGpuMonitor::default(),
+            selected: RwLock::new(initial),
+        }
+    }
+}
+
+impl AutoGpuMonitor {
+    fn cached_vendor(&self) -> Option<GpuVendor> {
+        *self.selected.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_vendor(&self, vendor: GpuVendor) {
+        *self.selected.write().unwrap_or_else(|e| e.into_inner()) = Some(vendor);
+    }
+
+    async fn resolve_info(&self) -> Option<GpuDeviceInfo> {
+        match self.cached_vendor() {
+            Some(GpuVendor::Nvidia) => self.nvidia.device_info().await,
+            Some(GpuVendor::Amd) => self.rocm.device_info().await,
+            _ => {
+                if let Some(info) = self.nvidia.device_info().await {
+                    self.set_vendor(GpuVendor::Nvidia);
+                    Some(info)
+                } else if let Some(info) = self.rocm.device_info().await {
+                    self.set_vendor(GpuVendor::Amd);
+                    Some(info)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl GpuMonitor for AutoGpuMonitor {
+    async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+        match self.cached_vendor() {
+            Some(GpuVendor::Nvidia) => self.nvidia.available_vram_mb().await,
+            Some(GpuVendor::Amd) => self.rocm.available_vram_mb().await,
+            _ => {
+                if let Ok(mb) = self.nvidia.available_vram_mb().await {
+                    self.set_vendor(GpuVendor::Nvidia);
+                    Ok(mb)
+                } else if let Ok(mb) = self.rocm.available_vram_mb().await {
+                    self.set_vendor(GpuVendor::Amd);
+                    Ok(mb)
+                } else {
+                    Err(RecoveryError::QueryFailed)
+                }
+            }
+        }
+    }
+
+    async fn total_vram_mb(&self) -> Result<u64, RecoveryError> {
+        match self.cached_vendor() {
+            Some(GpuVendor::Nvidia) => self.nvidia.total_vram_mb().await,
+            Some(GpuVendor::Amd) => self.rocm.total_vram_mb().await,
+            _ => {
+                if let Ok(mb) = self.nvidia.total_vram_mb().await {
+                    self.set_vendor(GpuVendor::Nvidia);
+                    Ok(mb)
+                } else if let Ok(mb) = self.rocm.total_vram_mb().await {
+                    self.set_vendor(GpuVendor::Amd);
+                    Ok(mb)
+                } else {
+                    Err(RecoveryError::QueryFailed)
+                }
+            }
+        }
+    }
+
+    async fn device_info(&self) -> Option<GpuDeviceInfo> {
+        self.resolve_info().await
     }
 }
 
@@ -917,5 +1312,62 @@ impl Drop for ProcessTree {
                 libc::kill(-(self.pid as i32), libc::SIGKILL);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_HIP_INFO: &str = r#"
+--------------------------------------------------------------------------------
+device#                           0
+Name:                             AMD Radeon(TM) Graphics
+isIntegrated:                     1
+gcnArchName:                      gfx1036:sramecc+:xnack-
+totalGlobalMem:                   35.84 GB
+memInfo.total:                    35.84 GB
+memInfo.free:                     35.69 GB (100%)
+--------------------------------------------------------------------------------
+device#                           1
+Name:                             AMD Radeon RX 6800 XT
+isIntegrated:                     0
+gcnArchName:                      gfx1030
+totalGlobalMem:                   15.98 GB
+memInfo.total:                    15.98 GB
+memInfo.free:                     15.85 GB (99%)
+"#;
+
+    #[test]
+    fn parse_hip_info_prefers_discrete_gpu_over_igpu() {
+        let devices = parse_hip_info_devices(SAMPLE_HIP_INFO);
+        assert_eq!(devices.len(), 2);
+        assert!(devices[0].is_integrated);
+        assert_eq!(devices[0].arch.as_deref(), Some("gfx1036"));
+        assert!(!devices[1].is_integrated);
+        assert_eq!(devices[1].arch.as_deref(), Some("gfx1030"));
+        assert_eq!(devices[1].total_vram_mb, 16364);
+        assert_eq!(devices[1].free_vram_mb, 16230);
+
+        let preferred = select_preferred_hip_device(&devices).unwrap();
+        assert_eq!(preferred.index, 1);
+        assert_eq!(preferred.name, "AMD Radeon RX 6800 XT");
+    }
+
+    #[test]
+    fn parse_hip_info_falls_back_to_igpu_when_only_igpu_exists() {
+        let only_igpu = r#"
+device#                           0
+Name:                             AMD Radeon(TM) Graphics
+isIntegrated:                     1
+gcnArchName:                      gfx1036
+totalGlobalMem:                   8192 MB
+memInfo.free:                     6144 MB
+"#;
+        let devices = parse_hip_info_devices(only_igpu);
+        let preferred = select_preferred_hip_device(&devices).unwrap();
+        assert_eq!(preferred.index, 0);
+        assert_eq!(preferred.total_vram_mb, 8192);
+        assert_eq!(preferred.free_vram_mb, 6144);
     }
 }
