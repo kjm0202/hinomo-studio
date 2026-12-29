@@ -163,18 +163,31 @@ fn is_nvidia_only_package(spec: &str) -> bool {
         || name.starts_with("tensorrt-")
 }
 
-fn parse_project_dependencies(pyproject: &Path) -> Result<Vec<String>, InstallerError> {
+fn parse_rocm_dependencies(pyproject: &Path) -> Result<(Vec<String>, Vec<String>), InstallerError> {
     let document: toml::Value = fs::read_to_string(pyproject)?
         .parse()
         .map_err(|_| InstallerError::EngineSourceMissing("pyproject.toml is not valid TOML"))?;
-    let Some(project) = document.get("project").and_then(toml::Value::as_table) else {
-        return Ok(Vec::new());
+    let dependencies = match document.get("project").and_then(toml::Value::as_table) {
+        Some(project) => parse_string_array(
+            project,
+            "dependencies",
+            "project.dependencies must be an array of non-empty strings",
+        )?,
+        None => Vec::new(),
     };
-    parse_string_array(
-        project,
-        "dependencies",
-        "project.dependencies must be an array of non-empty strings",
-    )
+    let excluded = match document
+        .get("tool")
+        .and_then(|tool| tool.get("uv"))
+        .and_then(toml::Value::as_table)
+    {
+        Some(uv) => parse_string_array(
+            uv,
+            "exclude-dependencies",
+            "tool.uv.exclude-dependencies must be an array of non-empty strings",
+        )?,
+        None => Vec::new(),
+    };
+    Ok((dependencies, excluded))
 }
 
 fn split_rocm_dependencies(deps: &[String], gfx_arch: &str) -> (Vec<String>, Vec<String>) {
@@ -716,7 +729,7 @@ fn verify_real_subdir(
     Ok(Some(current))
 }
 
-/// M0 짠3.2 Windows post-install hook for kukkiri engines:
+/// M0 §3.2 Windows post-install hook for kukkiri engines:
 /// Copies `nvidia/cuda_runtime/bin/cudart64_12.dll` into `PyNvVideoCodec/` inside the
 /// isolated `.venv` and verifies the copied DLL's SHA-256 digest while refusing links/escapes.
 pub(crate) fn apply_kukkiri_windows_cuda_runtime_dll(venv: &Path) -> Result<bool, InstallerError> {
@@ -1242,8 +1255,25 @@ impl EngineInstaller {
                     "--prerelease=disallow"
                 };
                 let options = parse_hinomo_install_options(&pyproject)?;
-                let deps = parse_project_dependencies(&pyproject)?;
+                let (deps, excluded) = parse_rocm_dependencies(&pyproject)?;
                 let (torch_specs, other_specs) = split_rocm_dependencies(&deps, gfx_arch);
+                // Both pip passes resolve transitive dependencies outside the uv project.
+                // Keep the exclusion file alive for both, including on Windows.
+                let excludes = if excluded.is_empty() {
+                    None
+                } else {
+                    let path = tempfile::Builder::new()
+                        .suffix(".txt")
+                        .tempfile_in(directory)?
+                        .into_temp_path();
+                    fs::write(&path, excluded.join("\n") + "\n")?;
+                    Some(path)
+                };
+                let apply_excludes = |args: &mut Vec<OsString>| {
+                    if let Some(path) = &excludes {
+                        args.extend(["--excludes".into(), path.as_os_str().into()]);
+                    }
+                };
                 if !torch_specs.is_empty() {
                     progress.phase(
                         InstallPhase::InstallingPackages,
@@ -1262,6 +1292,7 @@ impl EngineInstaller {
                         "--index-strategy".into(),
                         "first-index".into(),
                     ];
+                    apply_excludes(&mut torch_args);
                     for spec in &torch_specs {
                         torch_args.push(spec.into());
                     }
@@ -1315,6 +1346,7 @@ impl EngineInstaller {
                             "-r".into(),
                             req_file.clone().into_os_string(),
                         ];
+                        apply_excludes(&mut rest_args);
                         if constraints_file.is_file() {
                             rest_args.extend([
                                 "--constraint".into(),

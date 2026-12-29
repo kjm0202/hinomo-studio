@@ -64,6 +64,8 @@ export function PipelineSettings({
     seedBatchSize, setSeedBatchSize, seedBlocksToSwap, setSeedBlocksToSwap, seedModelPath,
     setSeedModelPath, dryRunUpscale, setDryRunUpscale, scaleOptions, applySeedVr2Preset,
   } = upscale;
+  const encoder = hardwareTierInfo?.encoder_backend;
+  const encoderPrefix = encoder === "amf" ? "AMD VCE " : encoder === "nvenc" ? "NVENC " : "";
 
   return (
     <VStack gap={3}>
@@ -682,7 +684,7 @@ export function PipelineSettings({
       <List density="compact">
         <ListItem
           label={t("encode")}
-          description={`${hardwareTierInfo?.encoder_backend === "amf" ? "AMD VCE" : "NVENC"} ${codec.toUpperCase()} + ${t("finalEncodeDesc")}`}
+          description={`${encoderPrefix}${codec.toUpperCase()} + ${t("finalEncodeDesc")}`}
           startContent={
             <Icon icon={FilmIcon} size="sm" />
           }

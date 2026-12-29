@@ -35,6 +35,11 @@ export function ExportSettings({
     selectedEngineIdForStage, activeStageOrder, handleApplyTierPresets, handleBrowseOutputDir,
     applyPreset, lowVram,
   } = output;
+  const noCodecs = supportedCodecs?.length === 0;
+  const codecLabel = noCodecs ? "codecNoneAvailable"
+    : !encoder || !supportedCodecs ? "codecUnverified"
+    : encoder === "amf" ? "codecAmf" : "codec";
+  const hevcDisabled = supportedCodecs != null && !supportedCodecs.includes("hevc");
 
   return (
     <VStack gap={3}>
@@ -150,9 +155,9 @@ export function ExportSettings({
       <Divider />
 
       <Selector
-        label={t(!encoder || !supportedCodecs ? "codecUnverified" : encoder === "amf" ? "codecAmf" : "codec")}
+        label={t(codecLabel)}
         labelTooltip={t("codecHint")}
-        isDisabled={supportedCodecs?.length === 0}
+        isDisabled={noCodecs}
         disabledMessage={t("codecUnavailable")}
         value={codec}
         onChange={(val) => {
@@ -175,11 +180,13 @@ export function ExportSettings({
         <Selector label={t("checkpoint")} labelTooltip={encoder ? t(encoder === "amf" ? "checkpointHintAmf" : "checkpointHint") : undefined} value={checkpointMode}
           options={[
             { value: "lossless_ffv1", label: t("lossless") },
-            { value: "near_lossless_nvenc", label: t(!encoder ? "nearGeneric" : encoder === "amf" ? "nearAmf" : "near"), disabled: supportedCodecs != null && !supportedCodecs.includes("hevc") },
+            { value: "near_lossless_nvenc", label: t(!encoder ? "nearGeneric" : encoder === "amf" ? "nearAmf" : "near"), disabled: hevcDisabled },
           ]}
-          onChange={value => persist({
-            checkpointMode: value === "near_lossless_nvenc" ? value : "lossless_ffv1",
-          })}
+          onChange={value => {
+            if (value === "lossless_ffv1" || (value === "near_lossless_nvenc" && !hevcDisabled)) {
+              persist({ checkpointMode: value });
+            }
+          }}
         />
         <Selector label={t("power")} labelTooltip={t("powerHint")} value={powerEventsReady ? powerAction : "none"}
           isDisabled={!powerEventsReady}

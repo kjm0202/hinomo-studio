@@ -269,9 +269,11 @@ def run_inference():
                 release()
         # The CLI installs a hook closing over its globals, including frames.
         sys.excepthook = hook
-        for layer in models["InpaintGenerator"].modules():
-            if hasattr(layer, "_normalizer_cache"):
-                layer._normalizer_cache.clear()
+        generator = models.get("InpaintGenerator")
+        if generator is not None:
+            for layer in generator.modules():
+                if hasattr(layer, "_normalizer_cache"):
+                    layer._normalizer_cache.clear()
         gc.collect()
         Path("chunk.done").touch()
 
@@ -297,6 +299,7 @@ from itertools import islice
 
 import seedvr2_runner as sdk
 import watermark_detect as wm
+from cli_progress import MAX_LINE_BYTES
 from watermark_detect import EngineFailure, require
 
 WEIGHTS = sdk.WEIGHT_SETS["watermark-propainterx"]
@@ -447,6 +450,7 @@ class InferenceWorker(ExitStack):
         self.reader = self.enter_context(log.open("rb"))
         self.child = self.enter_context(subprocess.Popen(
             command, cwd=cwd, env=env, stdout=writer, stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=subprocess.PIPE if self.persistent else subprocess.DEVNULL))
         self.callback(self._stop)
 
@@ -464,9 +468,18 @@ class InferenceWorker(ExitStack):
                 raise EngineFailure("ENGINE_CRASH", "ProPainterX worker unavailable") from exc
         stage, last = ("reusing models" if reused else "loading"), None
         progress = done
+        pending = b""
         while True:
             finished = child.poll() is not None
-            for line in reader.read().splitlines():
+            chunk_done = self.persistent and marker.is_file()
+            # A live log can stop mid-line between polls. Flush the last fragment
+            # only after the worker has completed this chunk or exited.
+            data = pending + reader.read()
+            lines = data.splitlines()
+            pending = b""
+            if not (finished or chunk_done) and data and not data.endswith((b"\r", b"\n")):
+                pending = lines.pop()[:MAX_LINE_BYTES]
+            for line in lines:
                 match = re.fullmatch(rb"HINOMO_DEVICE=(ROCm|CUDA|CPU|MPS)", line)
                 if match:
                     self.device = " " + match[1].decode("ascii")
@@ -482,7 +495,7 @@ class InferenceWorker(ExitStack):
                 last = message
             if finished:
                 break
-            if self.persistent and marker.is_file():
+            if chunk_done:
                 marker.unlink()
                 return
             if session.cancelled.wait(0.2):
