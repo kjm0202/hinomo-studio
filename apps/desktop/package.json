@@ -1,7 +1,7 @@
 {
   "name": "hinomo-desktop-ui",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.3.0",
   "type": "module",
   "scripts": {
     "test": "node --experimental-strip-types --test src/lib/__tests__/*.test.ts tests/*.test.mjs",

@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.2.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -52,10 +52,12 @@ These screenshots show the actual frontend with simulated desktop responses. The
 
 Use Windows 11 x64 with an NVIDIA CUDA GPU and driver and Microsoft Edge WebView2 Runtime. Video export requires NVENC support in both the GPU and FFmpeg, and GPU detection uses `nvidia-smi`. If `ffmpeg` and `ffprobe` are not on PATH yet, click **Install FFmpeg** in the top banner or Engine Settings after launching the app to download and verify them automatically. Automatic installation saves both tools to `<data_dir>/tools/ffmpeg/bin` in the app data folder. For manual setup, put both `ffmpeg.exe` and `ffprobe.exe` there or add their folder to `PATH`.
 
+**Upgrading from v1.2.3 or earlier?** Close Hinomo and install v1.3.0 manually once. Extract it into a new folder and keep your existing data. Starting with v1.3.0, the portable app can install later signed releases from the update banner.
+
 1. Download the ZIP and its `.sha256` file into the same folder. Run the following in PowerShell and continue only if it prints `True`.
 
 ```powershell
-$zip = 'HinomoStudio-v1.2.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.3.0-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -113,6 +115,8 @@ Hinomo Studio/
 |       |   |-- lib/
 |       |   |   `-- __tests__/
 |       |   |-- pages/
+|       |   |   |-- WorkbenchPage.tsx
+|       |   |   `-- workbench/
 |       |   |-- App.tsx
 |       |   `-- main.tsx
 |       |-- src-tauri/
@@ -120,7 +124,7 @@ Hinomo Studio/
 |       |   |-- src/
 |       |   |   |-- lib.rs
 |       |   |   |-- main.rs
-|       |   |   `-- runtime.rs
+|       |   |   `-- runtime/
 |       |   |-- tests/
 |       |   |-- build.rs
 |       |   |-- Cargo.toml
@@ -146,8 +150,9 @@ Hinomo Studio/
 |   |   `-- tests/
 |   `-- runtime/
 |       |-- Cargo.toml
+|       |-- build.rs
 |       |-- src/                 (catalog, installer, keyring, persistence,
-|       |                         pipeline, power, privacy, scheduler,
+|       |                         pipeline, portable, power, privacy, scheduler,
 |       |                         supervisor, translate, updates)
 |       `-- tests/
 |-- docs/
@@ -160,13 +165,15 @@ Hinomo Studio/
 |   |-- M6-RELEASE-CHECKLIST.md
 |   |-- RELEASE-NOTES-v1.0.0.md
 |   |-- RELEASE-NOTES-v1.1.0.md
-|   `-- RELEASE-NOTES-v1.2.0.md
+|   `-- RELEASE-NOTES-v1.3.0.md
 |-- engines/
 |   |-- mosaic-kukkiri-kiyo-ltx-v12/
 |   |-- mosaic-kukkiri-kiyo-v4/
 |   |-- sdk/
+|   |   |-- cli_progress.py
 |   |   |-- hinomo_ipc.py
 |   |   |-- seedvr2_runner.py
+|   |   |-- test_cli_progress.py
 |   |   |-- test_watermark_detect.py
 |   |   |-- upscale_weights.json
 |   |   `-- watermark_detect.py
@@ -181,7 +188,10 @@ Hinomo Studio/
 |   `-- watermark-propainterx/
 |-- scripts/
 |   |-- check-runtime-notices.py
-|   `-- package-portable-zip.ps1
+|   |-- package-portable-zip.ps1
+|   |-- portable-files.txt
+|   |-- sign-update.mjs
+|   `-- update-keys.json
 |-- tests/
 |   `-- fixtures/
 |       |-- lama_video_tool.py
@@ -240,7 +250,14 @@ The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provid
 - **Installation paths** — For both engines, use the setup dialog or Engine Settings to change the suggested paths or link existing folders. The source overrides `HINOMO_SEEDVR2_DIR` and `HINOMO_PROPAINTERX_DIR` take precedence over saved UI paths.
 - **DiffuEraser (experimental)** — Supply a compatible Diffusers model folder with `model_index.json` and safetensors weights. Place it at `<data_dir>/models/watermark-diffueraser/` or select it in the GUI.
 - **NVIDIA RTX Video SDK (BYOB, advanced option)** — Register your SDK only if you want to re-encode files with it. Real-time upscaling in players such as MPC-BE requires no SDK setup here.
+- **Hinomo Studio updates** — In Engine Settings, check for releases manually or enable automatic checks. When no jobs, previews, installs or power actions are active, select **Update now** to verify the Ed25519 signature and the SHA-256 hashes of the ZIP and its files. The helper backs up managed files, replaces them and checks that the new app starts. If startup fails, it rolls back after confirming the new process has exited. Private mode disables automatic checks and in-app replacement. Manual check results stay in memory. Do not install a release that fails verification.
 - **Upstream update alerts** — Engine Settings checks for new commits in kukkiri, SeedVR2, ProPainterX and FlashVSR+. Open the changelog link or keep the current verified version. Private mode blocks automatic checks and allows manual checks only.
+
+### Reliability in v1.3.0
+
+- The desktop runtime, scheduler and Workbench are split into smaller modules for job management, resource checks and editing controls.
+- The scheduler checks process-tree termination before reusing the GPU or deleting temporary files. It checks each distinct work and output volume for at least 16 MiB for subtitles or 256 MiB for video.
+- If an update stops midway, the installation marker travels with the folder. Keep the marker and backups intact. If the app cannot verify a safe recovery, it blocks jobs and displays recovery instructions.
 
 ### Hardware tiers and recommendations
 
@@ -268,34 +285,35 @@ Use Git, Rust/Cargo with the MSVC toolchain, Node.js and npm on Windows. Activat
 ```powershell
 Push-Location apps/desktop
 npm.cmd ci
-node --experimental-strip-types --test src/lib/__tests__/*.test.ts
+npm.cmd test
 npm.cmd run build
 npx.cmd astryx doctor --built dist
 Pop-Location
 $env:HINOMO_PYTHON = (Get-Command python).Source
-python -m unittest discover -s engines/sdk -p "test_watermark_detect.py" -v
-python scripts/check-runtime-notices.py
+python -B -m unittest discover -s engines/sdk -p "test_*.py" -v
+python -B scripts/check-runtime-notices.py
+$env:HINOMO_STRICT_TESTS = "1"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build -p hinomo-desktop --release --locked --features custom-protocol
 ```
 
-Build the ZIP from the repository root. The [packaging script](scripts/package-portable-zip.ps1) reads the workspace version and writes to `dist/release/` by default. Override these with `-Version` and `-OutputDir`. The `-SkipFrontendBuild` switch reuses `apps/desktop/dist/` and still runs Astryx doctor.
+Run the [packaging script](scripts/package-portable-zip.ps1) from the repository root. It uses the workspace version and writes to `dist/release/` by default. Use `-OutputDir` to change the destination. `-SkipFrontendBuild` reuses `apps/desktop/dist/` and still runs Astryx doctor. Only unsigned builds accept `-Version`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-The script remaps build paths, scans for local paths and account names, checks the 33-file allowlist, extracts the archive and verifies SHA-256.
+The script remaps build paths, scans for local paths and account names, checks the 34-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
 
 ## Verification Scope & Platform Support
 
-The Windows 11 test system used an NVIDIA RTX 5070 Ti with 16 GB of VRAM. The recorded GUI checks covered standalone startup without a console window, language switching, help and tooltips, GPU detection and presets, engine visibility and license prompts, media loading and Split Compare, and a short export with audio playback.
+The automated suite covers 49 Node tests (`npm test`), 32 Python SDK tests (`test_*.py`) and 318 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 295 Rust tests without a GPU. The optional `verify-portable-zip` job checks the release archive. The optional `verify-real-gpu` job runs 22 NVENC tests and one LaMa CUDA end-to-end test.
 
-GUI cancellation during processing, the complete private-mode flow and the power countdown and cancellation have automated coverage only. The ignored `m2_e2e_real_lama` test and Linux CUDA execution remain unverified. Linux compatibility is structural.
+The runtime notice check compares all 215 external Windows Rust crates with the license inventory. See the release notes for measured results and the limits of the verification.
 
-[Release notes](docs/RELEASE-NOTES-v1.2.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
+[Release notes](docs/RELEASE-NOTES-v1.3.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
 
 ## License & Third-Party Notices
 

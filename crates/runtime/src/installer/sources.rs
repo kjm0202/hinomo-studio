@@ -1,5 +1,12 @@
 use super::*;
-use std::{collections::BTreeMap, io::Read, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
@@ -346,6 +353,7 @@ impl EngineInstaller {
     pub(super) async fn prepare_source(
         &self,
         id: &str,
+        progress: &mut Reporter<impl FnMut(InstallProgress) + Send>,
     ) -> Result<Option<PathView>, InstallerError> {
         let Some(spec) = source(id) else {
             return Ok(None);
@@ -362,11 +370,15 @@ impl EngineInstaller {
                 if std::env::var("HINOMO_OFFLINE").as_deref() == Ok("1") {
                     return Err(InstallerError::EngineSourceMissing("offline"));
                 }
-                let bytes = self.source_provider.fetch(spec.repo, spec.rev).await?;
+                let bytes = progress
+                    .wait(self.source_provider.fetch(spec.repo, spec.rev))
+                    .await?;
                 let target = view.source_dir.clone().unwrap();
-                tokio::task::spawn_blocking(move || install_archive(&target, spec, &bytes))
-                    .await
-                    .map_err(|_| InstallerError::PathEscape)??;
+                progress
+                    .blocking_source(move |cancelled| {
+                        install_archive(&target, spec, &bytes, &cancelled)
+                    })
+                    .await?;
                 view.check(spec)?;
             }
             Err(e) => return Err(e),
@@ -523,7 +535,12 @@ fn tree_hash(root: &Path) -> Result<String, InstallerError> {
         .collect())
 }
 
-fn install_archive(target: &Path, spec: Source, bytes: &[u8]) -> Result<(), InstallerError> {
+fn install_archive(
+    target: &Path,
+    spec: Source,
+    bytes: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<(), InstallerError> {
     if bytes.len() > MAX_BYTES || sha256_hex(bytes) != spec.archive {
         return Err(InstallerError::Download("source SHA-256 mismatch".into()));
     }
@@ -546,6 +563,9 @@ fn install_archive(target: &Path, spec: Source, bytes: &[u8]) -> Result<(), Inst
         spec.rev
     );
     for i in 0..archive.len() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(InstallerError::Cancelled);
+        }
         let file = archive
             .by_index(i)
             .map_err(|_| InstallerError::PathEscape)?;
@@ -591,6 +611,9 @@ fn install_archive(target: &Path, spec: Source, bytes: &[u8]) -> Result<(), Inst
     no_links(target)?;
     if target.try_exists()? || parent.canonicalize()? != base {
         return Err(InstallerError::PathEscape);
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(InstallerError::Cancelled);
     }
     fs::rename(&root, target)?;
     verify_source(target, spec, true)
@@ -666,7 +689,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let target = tmp.path().join(spec.id).join(spec.rev);
             let bytes = archive(spec, spec.entry);
-            assert!(install_archive(&target, spec, &bytes).is_err());
+            assert!(install_archive(&target, spec, &bytes, &AtomicBool::new(false)).is_err());
             let expected = tmp.path().join("expected");
             fs::create_dir(&expected).unwrap();
             fs::write(expected.join(spec.entry), b"fixture").unwrap();
@@ -685,13 +708,18 @@ mod tests {
                 let bad = archive(spec, name);
                 spec.archive = Box::leak(sha256_hex(&bad).into_boxed_str());
                 assert!(matches!(
-                    install_archive(&target, spec, &bad),
+                    install_archive(&target, spec, &bad, &AtomicBool::new(false)),
                     Err(InstallerError::PathEscape)
                 ));
                 assert!(!target.exists());
             }
             spec.archive = Box::leak(sha256_hex(&bytes).into_boxed_str());
-            install_archive(&target, spec, &bytes).unwrap();
+            assert!(matches!(
+                install_archive(&target, spec, &bytes, &AtomicBool::new(true)),
+                Err(InstallerError::Cancelled)
+            ));
+            assert!(!target.exists());
+            install_archive(&target, spec, &bytes, &AtomicBool::new(false)).unwrap();
             fs::write(target.join("unexpected.py"), b"extra").unwrap();
             assert!(verify_source(&target, spec, true).is_err());
         }

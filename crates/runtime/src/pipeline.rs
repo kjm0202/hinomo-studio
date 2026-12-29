@@ -1227,6 +1227,79 @@ pub(crate) async fn run_preview_sample(
     extracted
 }
 
+fn frame_offsets(duration_seconds: f64, range: ClipRange, frame_count: usize) -> Vec<u64> {
+    let max_offset_ms = ((duration_seconds * 1000.0).floor() as u64)
+        .min(range.duration_ms())
+        .saturating_sub(50);
+    if frame_count <= 1 || max_offset_ms == 0 {
+        vec![max_offset_ms / 2]
+    } else {
+        (0..frame_count)
+            .map(|index| (max_offset_ms * index as u64) / (frame_count as u64 - 1))
+            .collect()
+    }
+}
+
+async fn preview_bytes(
+    command: hinomo_media::MediaCommand,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, PipelineError> {
+    let output = crate::supervisor::preview_output(command, cancel)
+        .await?
+        .ok_or(PipelineError::Cancelled)?;
+    if !output.status.success() {
+        return Err(MediaError::ToolFailed(output.status.code()).into());
+    }
+    Ok(output.stdout)
+}
+
+async fn preview_png(
+    tools: &MediaTools,
+    source: &Path,
+    timestamp: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, PipelineError> {
+    let mut bytes = preview_bytes(tools.frame_png_command(source, timestamp)?, cancel).await?;
+    if bytes.is_empty() && timestamp > 0 {
+        bytes = preview_bytes(tools.frame_png_command(source, 0)?, cancel).await?;
+    }
+    Ok(MediaTools::validate_frame_png(bytes)?)
+}
+
+pub(crate) async fn extract_preview_pairs_cancellable(
+    tools: &MediaTools,
+    source_path: &Path,
+    after_path: &Path,
+    range: ClipRange,
+    frame_count: usize,
+    cancel: &CancellationToken,
+) -> Result<PreviewSampleResult, PipelineError> {
+    let probe = preview_bytes(tools.probe_command(after_path), cancel).await?;
+    let info = hinomo_media::parse_ffprobe(&probe)?;
+    let offsets = frame_offsets(info.duration_seconds, range, frame_count);
+    let mut frames = Vec::with_capacity(offsets.len());
+    for offset_ms in offsets {
+        let timestamp_ms = range.start_ms() + offset_ms;
+        let before_png = preview_png(tools, source_path, timestamp_ms, cancel).await?;
+        let after_png = preview_png(tools, after_path, offset_ms, cancel).await?;
+        frames.push(PreviewFramePair {
+            timestamp_ms,
+            before_png,
+            after_png,
+        });
+    }
+    if cancel.is_cancelled() {
+        return Err(PipelineError::Cancelled);
+    }
+    Ok(PreviewSampleResult {
+        start_ms: range.start_ms(),
+        end_ms: range.end_ms(),
+        width: info.width,
+        height: info.height,
+        frames,
+    })
+}
+
 pub(crate) fn extract_preview_pairs(
     tools: &MediaTools,
     source_path: &Path,
@@ -1235,16 +1308,7 @@ pub(crate) fn extract_preview_pairs(
     frame_count: usize,
 ) -> Result<PreviewSampleResult, PipelineError> {
     let after_info = tools.probe(after_path)?;
-    let max_offset_ms = ((after_info.duration_seconds * 1000.0).floor() as u64)
-        .min(range.duration_ms())
-        .saturating_sub(50);
-    let offsets: Vec<u64> = if frame_count <= 1 || max_offset_ms == 0 {
-        vec![max_offset_ms / 2]
-    } else {
-        (0..frame_count)
-            .map(|index| (max_offset_ms * index as u64) / (frame_count as u64 - 1))
-            .collect()
-    };
+    let offsets = frame_offsets(after_info.duration_seconds, range, frame_count);
     let mut frames = Vec::with_capacity(offsets.len());
     for offset_ms in offsets {
         let timestamp_ms = range.start_ms() + offset_ms;

@@ -1,3 +1,4 @@
+import { localAppVersion } from "./appUpdate.ts";
 import { recoveryDestination } from "./privateRecovery.ts";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -12,8 +13,12 @@ import type {
   SchedulePowerActionInput,
   EngineCatalogItem,
   EnginePaths,
+  AppUpdate,
+  PortableStatus,
   UpdateReport,
   EngineInstallProgressEvent,
+  OperationSnapshot,
+  PreviewProgressEvent,
   EngineInstallStatus,
   FrameRate,
   FrameResponse,
@@ -327,6 +332,22 @@ export const saveEnginePaths = (engineId: string, paths: EnginePaths) =>
 export const syncPrivateMode = (privateMode: boolean) =>
   isTauriRuntime() ? invoke<void>("set_private_mode", { privateMode }) : Promise.resolve();
 
+export const checkAppUpdate = (privateMode: boolean, forceManual: boolean) =>
+  isTauriRuntime()
+    ? invoke<AppUpdate>("check_app_update", { privateMode, forceManual })
+    : Promise.resolve<AppUpdate>({
+        status: "unavailable", current_version: localAppVersion, latest_version: "", latest_tag: "",
+        summary: "", release_url: "", auto_check_updates: false,
+      });
+
+export const dismissAppUpdate = (latestTag: string) =>
+  isTauriRuntime()
+    ? invoke<AppUpdate>("dismiss_app_update", { latestTag })
+    : checkAppUpdate(false, false);
+
+export const openAppRelease = (latestTag: string) =>
+  isTauriRuntime() ? invoke<void>("open_app_release", { latestTag }) : Promise.resolve();
+
 export const checkEngineUpdates = (privateMode: boolean, forceManual: boolean) =>
   invoke<UpdateReport>("check_engine_updates", { privateMode, forceManual });
 
@@ -613,6 +634,33 @@ export async function deleteTermDictionary(name: string): Promise<boolean> {
   return invoke<boolean>("delete_term_dictionary", { name });
 }
 
+export async function listActiveOperations(): Promise<OperationSnapshot[]> {
+  return isTauriRuntime() ? invoke("list_active_operations") : [];
+}
+
+export async function cancelEngineInstall(engineId: string): Promise<void> {
+  if (isTauriRuntime()) await invoke("cancel_engine_install", { engineId });
+}
+
+export async function cancelPreviewSample(): Promise<void> {
+  if (isTauriRuntime()) await invoke("cancel_preview_sample");
+}
+
+export async function clearEngineWeights(engineId: string): Promise<number> {
+  return isTauriRuntime() ? invoke("clear_engine_weights", { engineId }) : 0;
+}
+
+export async function openEngineFolder(engineId: string, target: "runtime" | "weights"): Promise<void> {
+  if (isTauriRuntime()) await invoke("open_engine_folder", { engineId, target });
+}
+
+export async function listenPreviewProgress(
+  handler: (event: PreviewProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<PreviewProgressEvent>("preview-progress", event => handler(event.payload));
+}
+
 export async function subscribeInstallProgress(
   handler: (event: EngineInstallProgressEvent) => void
 ): Promise<UnlistenFn> {
@@ -770,4 +818,20 @@ export async function cancelPowerAction(): Promise<boolean> {
   mockCountdown = null;
   emitMock({ action, remaining_seconds: 0, status: "cancelled", message: null });
   return true;
+}
+
+export const confirmPortableHealth = () =>
+  isTauriRuntime() ? invoke<void>("confirm_portable_health") : Promise.resolve();
+
+export const portableStatus = (latestTag: string) =>
+  isTauriRuntime() ? invoke<void>("portable_status", { latestTag }) : Promise.reject("manual");
+
+export async function applyPortableUpdate(latestTag: string, progress: (status: PortableStatus) => void) {
+  if (!isTauriRuntime()) throw new Error("Desktop only");
+  const stop = await listen<PortableStatus>("portable-progress", event => progress(event.payload));
+  try {
+    await invoke<void>("apply_portable_update", { latestTag });
+  } finally {
+    stop();
+  }
 }

@@ -6,6 +6,8 @@ use hinomo_core::ipc::{
     IpcEvent, IpcHeader, ProtocolVersion, RunSpec,
 };
 use hinomo_media::{ArtifactExpectation, MediaTools};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::OsString,
@@ -697,6 +699,7 @@ pub struct Supervisor {
     pub(crate) media_tools: SharedMediaTools,
     monitor: Arc<dyn GpuMonitor>,
     config: SupervisorConfig,
+    cleanup_failed_attempts: bool,
 }
 
 impl Supervisor {
@@ -704,8 +707,20 @@ impl Supervisor {
         Self {
             monitor,
             config,
+            cleanup_failed_attempts: false,
             media_tools: SharedMediaTools::default(),
         }
+    }
+
+    pub(crate) fn for_scheduler(mut self) -> Self {
+        self.cleanup_failed_attempts = true;
+        self
+    }
+
+    pub(crate) fn for_interactive_preview(&self) -> Self {
+        let mut supervisor = self.clone();
+        supervisor.config.cancel_grace = Duration::ZERO;
+        supervisor
     }
 
     pub fn with_media_tools(self, tools: MediaTools) -> Self {
@@ -766,12 +781,14 @@ impl Supervisor {
             return Ok(cancelled_before_spawn(attempt_id));
         }
         let root = request.work_root.canonicalize()?;
-        let work = root.join(&attempt_id);
-        std::fs::create_dir(&work)?;
+        let mut work = tempfile::Builder::new()
+            .prefix(&attempt_id)
+            .rand_bytes(0)
+            .tempdir_in(root)?;
         request.spec.source_media =
             hinomo_core::domain::SourceMedia::new(request.spec.source_media.path().canonicalize()?)
                 .map_err(|_| SupervisorError::InvalidRequest)?;
-        request.spec.output_path = work.join(&request.spec.output_path);
+        request.spec.output_path = work.path().join(&request.spec.output_path);
         let private = request.spec.private_mode.0;
         let expected_path = request.spec.output_path.clone();
         let header = IpcHeader {
@@ -793,14 +810,9 @@ impl Supervisor {
         command.process_group(0);
         let started_at = std::time::Instant::now();
         let mut child = command.spawn()?;
-        let pid = child.id().ok_or(SupervisorError::TreeTermination)?;
-        let tree = match ProcessTree::new(pid) {
-            Ok(tree) => tree,
-            Err(_) => {
-                let _ = child.kill().await;
-                return Err(SupervisorError::TreeTermination);
-            }
-        };
+        // A live engine may still write here even if its supervising future is dropped.
+        work.disable_cleanup(true);
+        let mut tree = ProcessTree::attach(&mut child).await?;
         let (invalid_tx, mut invalid_rx) = watch::channel(false);
         let stdout = child.stdout.take().ok_or(SupervisorError::InvalidRequest)?;
         let stderr = child.stderr.take().ok_or(SupervisorError::InvalidRequest)?;
@@ -862,29 +874,12 @@ impl Supervisor {
         };
         drop(stdin);
         let status = match status {
-            Some(status) => status,
-            None => {
-                tree.force(pid, self.config.io_timeout).await;
-                wait_child(child.wait(), self.config.io_timeout).await?
+            Some(status) => {
+                tree.finish(self.config.io_timeout).await?;
+                status
             }
+            None => tree.force(child.wait(), self.config.io_timeout).await?,
         };
-        if tree
-            .active()
-            .map_err(|_| SupervisorError::TreeTermination)?
-        {
-            tree.terminate_remaining();
-        }
-        let tree_deadline = Instant::now() + self.config.io_timeout;
-        while tree
-            .active()
-            .map_err(|_| SupervisorError::TreeTermination)?
-        {
-            if Instant::now() >= tree_deadline {
-                return Err(SupervisorError::TreeTermination);
-            }
-            time::sleep(Duration::from_millis(20)).await;
-        }
-        tree.disarm();
         let finished_at = std::time::Instant::now();
         let events = match time::timeout(self.config.io_timeout, &mut event_task).await {
             Ok(Ok(summary)) => summary,
@@ -907,7 +902,7 @@ impl Supervisor {
         let candidate = events
             .result
             .as_deref()
-            .and_then(|path| validate_result(&work, &expected_path, path).ok());
+            .and_then(|path| validate_result(work.path(), &expected_path, path).ok());
         let result = match candidate {
             Some(artifact)
                 if artifact
@@ -935,6 +930,15 @@ impl Supervisor {
         } else {
             failed("Stage completion gate rejected the attempt")
         };
+        if self.cleanup_failed_attempts
+            && !private
+            && !matches!(disposition, AttemptDisposition::Completed(_))
+        {
+            work.disable_cleanup(false);
+            if let Err(error) = work.close() {
+                eprintln!("attempt cleanup failed id={attempt_id}: {error}");
+            }
+        }
         Ok(AttemptReport {
             attempt_id,
             disposition,
@@ -1093,7 +1097,7 @@ async fn read_events(
                                     *report = hinomo_core::ipc::ProgressReport::new(
                                         report.completed(),
                                         report.total(),
-                                        None,
+                                        private_progress_label(report.message()),
                                     )
                                     .unwrap();
                                 }
@@ -1149,25 +1153,148 @@ async fn drain_stderr(mut stderr: impl AsyncRead + Unpin, capacity: usize) -> (V
     (tail.into(), total)
 }
 
+impl ProcessTree {
+    async fn attach(child: &mut tokio::process::Child) -> Result<Self, SupervisorError> {
+        let pid = child.id().ok_or(SupervisorError::TreeTermination)?;
+        match Self::new(pid) {
+            Ok(tree) => Ok(tree),
+            Err(error) => {
+                let killed = child.kill().await;
+                let waited = child.wait().await;
+                eprintln!(
+                    "tree attach failed pid={pid}: {error}, kill={killed:?}, wait={waited:?}"
+                );
+                Err(SupervisorError::TreeTermination)
+            }
+        }
+    }
+
+    async fn force(
+        &mut self,
+        wait: impl std::future::Future<Output = io::Result<std::process::ExitStatus>>,
+        timeout: Duration,
+    ) -> Result<std::process::ExitStatus, SupervisorError> {
+        #[cfg(windows)]
+        let snapshot = self.track_members();
+        self.signal_tree(timeout).await;
+        let status = wait_child(wait, timeout).await.inspect_err(|_| {
+            eprintln!(
+                "forced wait failed pid={} active={:?}",
+                self.pid,
+                self.active()
+            );
+        })?;
+        #[cfg(windows)]
+        snapshot?;
+        self.finish(timeout).await?;
+        Ok(status)
+    }
+
+    async fn finish(&mut self, timeout: Duration) -> Result<(), SupervisorError> {
+        let deadline = Instant::now() + timeout;
+        let mut signalled = false;
+        loop {
+            let active = self.active().map_err(|error| {
+                eprintln!("tree query failed pid={}: {error}", self.pid);
+                SupervisorError::TreeTermination
+            })?;
+            #[cfg(windows)]
+            let pending = self.pending_pid().map_err(|error| {
+                eprintln!("child query failed pid={}: {error}", self.pid);
+                SupervisorError::TreeTermination
+            })?;
+            #[cfg(unix)]
+            let pending: Option<u32> = None;
+            if !active && pending.is_none() {
+                self.disarm();
+                return Ok(());
+            }
+            if !signalled && active {
+                #[cfg(windows)]
+                self.track_members()?;
+                self.terminate_remaining();
+                signalled = true;
+            }
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "tree timeout pid={} active={active} pending_pid={pending:?}",
+                    self.pid
+                );
+                return Err(SupervisorError::TreeTermination);
+            }
+            time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(20))).await;
+        }
+    }
+}
+
+pub(crate) async fn preview_output(
+    command: hinomo_media::MediaCommand,
+    cancel: &CancellationToken,
+) -> Result<Option<std::process::Output>, SupervisorError> {
+    let mut cmd = crate::background_command(command.program);
+    cmd.args(command.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let mut child = cmd.spawn()?;
+    let mut tree = ProcessTree::attach(&mut child).await?;
+    let timeout = Duration::from_secs(5);
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            tree.force(async { output.await.map(|out| out.status) }, timeout).await?;
+            None
+        }
+        result = &mut output => {
+            tree.finish(timeout).await?;
+            Some(result?)
+        },
+    };
+    Ok(result.filter(|_| !cancel.is_cancelled()))
+}
+
+fn private_progress_label(message: Option<&str>) -> Option<String> {
+    let message = message?;
+    let label = message
+        .strip_prefix("kukkiri ")
+        .unwrap_or(message)
+        .split_ascii_whitespace()
+        .next()?;
+    match label {
+        "downloading" | "checking" | "loading" | "preparing" | "detect" | "detecting" | "ltx"
+        | "remaster" | "restoring" | "processing" | "remux" | "encoding" => Some(label.into()),
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
-struct ProcessTree(usize);
+struct ProcessTree {
+    pid: u32,
+    job: OwnedHandle,
+    members: BTreeMap<u32, OwnedHandle>,
+}
 
 #[cfg(windows)]
 impl ProcessTree {
     fn new(pid: u32) -> io::Result<Self> {
-        use windows_sys::Win32::{
-            Foundation::CloseHandle,
-            System::{
-                JobObjects::*,
-                Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
-            },
+        use windows_sys::Win32::System::{
+            JobObjects::*,
+            Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE},
         };
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let tree = Self(job as usize);
+            let owned_job = OwnedHandle::from_raw_handle(job);
             let mut settings: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             settings.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if SetInformationJobObject(
@@ -1179,17 +1306,23 @@ impl ProcessTree {
             {
                 return Err(io::Error::last_os_error());
             }
-            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            let process = OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
             if process.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let assigned = AssignProcessToJobObject(job, process);
-            let error = io::Error::last_os_error();
-            CloseHandle(process);
-            if assigned == 0 {
-                return Err(error);
+            let child = OwnedHandle::from_raw_handle(process);
+            if AssignProcessToJobObject(job, process) == 0 {
+                return Err(io::Error::last_os_error());
             }
-            Ok(tree)
+            Ok(Self {
+                pid,
+                job: owned_job,
+                members: BTreeMap::from([(pid, child)]),
+            })
         }
     }
 
@@ -1198,7 +1331,7 @@ impl ProcessTree {
         unsafe {
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
             if QueryInformationJobObject(
-                self.0 as _,
+                self.job.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
                 &mut info as *mut _ as _,
                 std::mem::size_of_val(&info) as u32,
@@ -1211,8 +1344,87 @@ impl ProcessTree {
         }
     }
 
-    async fn force(&self, pid: u32, timeout: Duration) {
-        let _ = time::timeout(
+    // Job accounting can reach zero before the last descendant handle is signalled.
+    fn track_members(&mut self) -> Result<(), SupervisorError> {
+        self.snapshot_members().map_err(|error| {
+            eprintln!("tree snapshot failed pid={}: {error}", self.pid);
+            SupervisorError::TreeTermination
+        })
+    }
+
+    fn snapshot_members(&mut self) -> io::Result<()> {
+        use windows_sys::Win32::{
+            Foundation::{ERROR_INVALID_PARAMETER, ERROR_MORE_DATA},
+            System::{
+                JobObjects::*,
+                Threading::{OpenProcess, PROCESS_SYNCHRONIZE},
+            },
+        };
+        let mut buffer = vec![0usize; 32];
+        loop {
+            let list = buffer
+                .as_mut_ptr()
+                .cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            unsafe {
+                if QueryInformationJobObject(
+                    self.job.as_raw_handle(),
+                    JobObjectBasicProcessIdList,
+                    list.cast(),
+                    std::mem::size_of_val(buffer.as_slice()) as u32,
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) && buffer.len() < 65536
+                    {
+                        buffer.resize(buffer.len() * 2, 0);
+                        continue;
+                    }
+                    return Err(error);
+                }
+                let ids = std::slice::from_raw_parts(
+                    std::ptr::addr_of!((*list).ProcessIdList).cast::<usize>(),
+                    (*list).NumberOfProcessIdsInList as usize,
+                );
+                for &id in ids {
+                    let pid = id as u32;
+                    if self.members.contains_key(&pid) {
+                        continue;
+                    }
+                    let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+                    if handle.is_null() {
+                        let error = io::Error::last_os_error();
+                        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    self.members
+                        .insert(pid, OwnedHandle::from_raw_handle(handle));
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    fn pending_pid(&self) -> io::Result<Option<u32>> {
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
+        for (&pid, handle) in &self.members {
+            match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+                WAIT_OBJECT_0 => (),
+                WAIT_TIMEOUT => return Ok(Some(pid)),
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
+        Ok(None)
+    }
+
+    async fn signal_tree(&self, timeout: Duration) {
+        let pid = self.pid;
+        let result = time::timeout(
             timeout,
             crate::background_command("taskkill")
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -1220,24 +1432,28 @@ impl ProcessTree {
                 .output(),
         )
         .await;
+        if !matches!(result, Ok(Ok(out)) if out.status.success()) {
+            eprintln!("taskkill failed or timed out pid={pid}");
+        }
         self.terminate_remaining();
     }
 
     fn terminate_remaining(&self) {
         unsafe {
-            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0 as _, 1);
+            if windows_sys::Win32::System::JobObjects::TerminateJobObject(
+                self.job.as_raw_handle(),
+                1,
+            ) == 0
+            {
+                eprintln!(
+                    "job termination failed pid={}: {}",
+                    self.pid,
+                    io::Error::last_os_error()
+                );
+            }
         }
     }
     fn disarm(&self) {}
-}
-
-#[cfg(windows)]
-impl Drop for ProcessTree {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -1290,7 +1506,7 @@ impl ProcessTree {
             Err(error)
         }
     }
-    async fn force(&self, _pid: u32, _timeout: Duration) {
+    async fn signal_tree(&self, _timeout: Duration) {
         self.terminate_remaining();
     }
     fn terminate_remaining(&self) {
@@ -1369,5 +1585,18 @@ memInfo.free:                     6144 MB
         assert_eq!(preferred.index, 0);
         assert_eq!(preferred.total_vram_mb, 8192);
         assert_eq!(preferred.free_vram_mb, 6144);
+    }
+
+    #[test]
+    fn private_progress_only_exposes_known_stage_labels() {
+        for (input, label) in [
+            ("downloading secret.safetensors (file 33%)", "downloading"),
+            ("kukkiri restoring private.mp4", "restoring"),
+            ("encoding /home/private", "encoding"),
+        ] {
+            assert_eq!(private_progress_label(Some(input)).as_deref(), Some(label));
+        }
+        assert!(private_progress_label(Some("secret.mov")).is_none());
+        assert!(private_progress_label(Some("encoding.mp4")).is_none());
     }
 }

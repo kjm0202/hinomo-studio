@@ -2,6 +2,7 @@
 param(
     [string]$Version,
     [string]$OutputDir = 'dist/release',
+    [string]$SigningKeyPath = $env:HINOMO_SIGNING_KEY_PATH,
     [switch]$SkipFrontendBuild
 )
 
@@ -10,22 +11,10 @@ Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $desktop = Join-Path $root 'apps/desktop'
 $exeName = 'hinomo-desktop.exe'
-$documents = @('README.md', 'README.ko.md', 'LICENSE', 'NOTICE', 'THIRD-PARTY-NOTICES.md')
-$engineIds = @(
-    'mosaic-kukkiri-kiyo-ltx-v12', 'mosaic-kukkiri-kiyo-v4',
-    'stt-kotoba-whisper', 'stt-whisperx',
-    'upscale-flashvsr-plus', 'upscale-seedvr2-3b', 'upscale-seedvr2-7b', 'upscale-tspan',
-    'watermark-diffueraser', 'watermark-lama', 'watermark-propainterx'
-)
-$engineFiles = @(
-    'engines/watermark-lama/uv.lock',
-    'engines/sdk/hinomo_device.py', 'engines/sdk/hinomo_ipc.py', 'engines/sdk/seedvr2_runner.py',
-    'engines/sdk/upscale_weights.json', 'engines/sdk/watermark_detect.py'
-)
-foreach ($id in $engineIds) {
-    $engineFiles += "engines/$id/entrypoint.py", "engines/$id/pyproject.toml"
-}
-$excluded = '(?i)(^|/)(__pycache__|\.venv)(/|$)|\.(pyc|pdb|ckpt|safetensors|gguf|pth|pt|onnx|engine)$|^engines/sdk/test_(watermark_detect|hinomo_device)\.py$'
+$managed = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'portable-files.txt')
+$documents = @($managed -cnotmatch '^engines/')
+$engineFiles = @($managed -cmatch '^engines/')
+$excluded = '(?i)(^|/)(__pycache__|\.venv)(/|$)|\.(pyc|pdb|ckpt|safetensors|gguf|pth|pt|onnx|engine)$|^engines/sdk/test_(watermark_detect|cli_progress|hinomo_device)\.py$'
 
 function Assert-ExitCode([string]$command) {
     if ($LASTEXITCODE -ne 0) {
@@ -106,6 +95,7 @@ Push-Location -LiteralPath $root
 try {
     $theme = Join-Path $desktop 'astryx-themes.ts'
     if ([IO.File]::ReadAllBytes($theme) -contains 13) { throw 'astryx-themes.ts must use LF' }
+    if ($Version -and $SigningKeyPath) { throw 'Signed packages use the workspace version' }
     if (!$Version) {
         $manifest = [IO.File]::ReadAllText((Join-Path $root 'Cargo.toml'))
         $section = [regex]::Match($manifest, '(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\z)')
@@ -118,7 +108,7 @@ try {
     $repository = [IO.Directory]::GetParent($common).FullName
     $tracked = git ls-files engines
     Assert-ExitCode 'git ls-files'
-    $trackedEngines = @($tracked | Where-Object { $_ -cnotin @('engines/sdk/test_watermark_detect.py', 'engines/sdk/test_hinomo_device.py') })
+    $trackedEngines = @($tracked | Where-Object { $_ -cnotmatch '^engines/sdk/test_(watermark_detect|cli_progress|hinomo_device)\.py$' })
     Assert-FileList $trackedEngines $engineFiles
     Push-Location -LiteralPath $desktop
     try {
@@ -154,7 +144,14 @@ try {
         }
         Assert-Package $stage
         $archive = Join-Path $temp "$name.zip"
-        [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive, 'Optimal', $true)
+        # Windows PowerShell's CreateFromDirectory can emit backslashes in ZIP names.
+        $stream = [IO.Compression.ZipFile]::Open($archive, 'Create')
+        try {
+            foreach ($path in @($exeName) + $managed) {
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $stream, (Join-Path $stage $path), "$name/$path", 'Optimal') | Out-Null
+            }
+        } finally { $stream.Dispose() }
         $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
         $checksum = "$hash  $name.zip"
         [IO.File]::WriteAllLines("$archive.sha256", [string[]]@($checksum), [Text.Encoding]::ASCII)
@@ -163,6 +160,13 @@ try {
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hash -or
             [IO.File]::ReadAllText("$archive.sha256").TrimEnd() -cne $checksum) {
             throw 'SHA-256 verification failed'
+        }
+        if ($SigningKeyPath) {
+            node (Join-Path $PSScriptRoot 'sign-update.mjs') $SigningKeyPath $Version $archive (Join-Path $unpack $name)
+            Assert-ExitCode 'sign and verify manifest'
+            foreach ($file in 'update-manifest.json', 'update-manifest.json.sig') {
+                [IO.File]::Copy((Join-Path $temp $file), (Join-Path $output $file), $true)
+            }
         }
         [IO.File]::Copy($archive, $zip, $true)
         [IO.File]::Copy("$archive.sha256", "$zip.sha256", $true)

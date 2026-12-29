@@ -1,7 +1,9 @@
+import { PortableUpdate, RecoveryGuidance, type PortableControl } from "../components/PortableUpdate";
+import { appVersionLabel, currentAppVersionLabel } from "../lib/appUpdate";
 import { formatFfmpegProgress } from "../lib/i18n";
 import { HelpHint } from "../components/HelpHint";
 import { stageNames, useTranslation } from "../lib/language";
-import { installationCounts, sourceGroup, sourcePresentation, withEngineFolder } from "../lib/engineSettings";
+import { type CategoryKey, installationCounts, sourceGroup, sourcePresentation, withEngineFolder } from "../lib/engineSettings";
 import { useMemo, useEffect, useState, type CSSProperties } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
@@ -20,7 +22,8 @@ import {
   VStack,
 } from "@astryxdesign/core/Layout";
 import { List, ListItem } from "@astryxdesign/core/List";
-import { ProgressBar } from "@astryxdesign/core/ProgressBar";
+import { InstallEstimates, OperationProgress } from "../components/OperationProgress";
+import { EngineStorageActions } from "../components/EngineStorageActions";
 import { Switch } from "@astryxdesign/core/Switch";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
@@ -49,7 +52,6 @@ import {
   deleteTermDictionary,
   deleteTranslationProfile,
   formatBytes,
-  installEngine,
   checkEngineUpdates,
   dismissEngineUpdate,
   openEngineChanges,
@@ -64,8 +66,9 @@ import {
 import type {
   EngineCatalogItem,
   EnginePaths,
+  AppUpdate,
   UpdateReport,
-  EngineInstallProgressEvent,
+  OperationSnapshot,
   FfmpegInstallProgressEvent,
   FfmpegStatus,
   Stage,
@@ -98,12 +101,6 @@ const sideNavHeading: CSSProperties = {
   marginInline: "var(--spacing-4)",
 };
 
-type CategoryKey =
-  | "all"
-  | Stage
-  | "translation_profiles"
-  | "term_dictionaries";
-
 const CATEGORY_ITEMS: { key: "all" | Stage; icon: typeof CpuChipIcon }[] = [
   { key: "all", icon: Squares2X2Icon },
   { key: "watermark_removal", icon: SparklesIcon },
@@ -113,7 +110,16 @@ const CATEGORY_ITEMS: { key: "all" | Stage; icon: typeof CpuChipIcon }[] = [
 ];
 
 interface EngineSettingsPageProps {
+  hasActiveJob: boolean;
+  activeCategory: CategoryKey;
+  setActiveCategory: (category: CategoryKey) => void;
+  initialEngineId?: string;
   privateMode: boolean;
+  appUpdate: AppUpdate | null;
+  appChecking: boolean;
+  portable: PortableControl;
+  onCheckAppUpdate: () => Promise<void>;
+  onAutoCheckChange: (enabled: boolean) => void;
   engines: EngineCatalogItem[];
   ffmpegStatus?: FfmpegStatus | null;
   ffmpegProgress?: FfmpegInstallProgressEvent | null;
@@ -123,7 +129,10 @@ interface EngineSettingsPageProps {
   onRefreshFfmpeg?: () => Promise<void>;
   translationProfiles: TranslationProfileView[];
   termDictionaries: TermDictionary[];
-  installProgress: Record<string, EngineInstallProgressEvent>;
+  operations: OperationSnapshot[];
+  cancelling: ReadonlySet<string>;
+  onCancelling: (id: string, pending: boolean) => void;
+  onInstall: (engineId: string) => Promise<void>;
   onRefreshEngines: () => Promise<void>;
   pathLocks: ReadonlySet<string>;
   onChangePaths: (id: string, paths: EnginePaths) => Promise<void>;
@@ -204,8 +213,25 @@ function EngineFolders({ engine, busy, changePaths }: {
   );
 }
 
-export default function EngineSettingsPage({
+export default function EngineSettingsPage(props: EngineSettingsPageProps) {
+  const t = useTranslation();
+  if (props.portable.recovery) {
+    return <RecoveryGuidance title={t("engines")} />;
+  }
+  return <EngineSettingsContent {...props} />;
+}
+
+function EngineSettingsContent({
+  hasActiveJob,
+  activeCategory,
+  setActiveCategory,
+  initialEngineId,
   privateMode,
+  appUpdate,
+  appChecking,
+  portable,
+  onCheckAppUpdate,
+  onAutoCheckChange,
   engines,
   ffmpegStatus = null,
   ffmpegProgress = null,
@@ -215,7 +241,10 @@ export default function EngineSettingsPage({
   onRefreshFfmpeg,
   translationProfiles,
   termDictionaries,
-  installProgress,
+  operations,
+  cancelling,
+  onCancelling,
+  onInstall,
   onRefreshEngines,
   pathLocks,
   onChangePaths,
@@ -225,8 +254,12 @@ export default function EngineSettingsPage({
 }: EngineSettingsPageProps) {
   const showToast = useToast();
   const isNarrow = useMediaQuery("(max-width: 48rem)");
-  const [mobileView, setMobileView] = useState<"nav" | "detail">("nav");
-  const [activeCategory, setActiveCategory] = useState<CategoryKey>("all");
+  const [mobileView, setMobileView] = useState<"nav" | "detail">(activeCategory === "all" ? "nav" : "detail");
+  const initialEngine = engines.find(engine =>
+    engine.id === initialEngineId && !engine.installed && !pathLocks.has(sourceGroup(engine.id)) &&
+    !operations.some(op => op.engine_id === engine.id)
+  );
+  const hasActiveOperation = operations.length > 0;
   const [busyEngineIds, setBusyEngineIds] = useState<Record<string, boolean>>(
     {}
   );
@@ -243,7 +276,9 @@ export default function EngineSettingsPage({
     });
   };
 
-  const [licenseDialogId, setLicenseDialogId] = useState<string | null>(null);
+  const [licenseDialogId, setLicenseDialogId] = useState<string | null>(
+    initialEngine?.installable && !initialEngine.byob ? initialEngine.id : null
+  );
   const licenseDialogEngine = engines.find(engine => engine.id === licenseDialogId) ?? null;
   const pathsLocked = (id: string) => pathLocks.has(sourceGroup(id));
   const savingInstallPaths = licenseDialogId !== null && pathsLocked(licenseDialogId);
@@ -255,8 +290,8 @@ export default function EngineSettingsPage({
     return onChangePaths(id, paths);
   };
 
-  const [expandedByobId, setExpandedByobId] = useState<string | null>(null);
-  const [byobPathInput, setByobPathInput] = useState("");
+  const [expandedByobId, setExpandedByobId] = useState<string | null>(initialEngine?.byob ? initialEngine.id : null);
+  const [byobPathInput, setByobPathInput] = useState(initialEngine?.byob_path ?? "");
   const [byobLicenseAccepted, setByobLicenseAccepted] = useState(false);
 
   const [profileDialogOpen, setProfileDialogOpen] = useState(false);
@@ -300,6 +335,11 @@ export default function EngineSettingsPage({
         : t(activeCategory === "all" ? "all" : stageNames[activeCategory]);
 
   const counts = installationCounts(visibleEngines);
+  const hasNewAppVersion = appUpdate?.status === "update_available" || appUpdate?.status === "dismissed";
+  const appStatus = hasNewAppVersion
+    ? t("appNewVersion").replace("{version}", appVersionLabel(appUpdate.latest_version)) +
+      (appUpdate.status === "dismissed" && !portable.running && !portable.awaitingConfirmation ? ` · ${t("appUpdateDismissed")}` : "")
+    : t(appUpdate?.status === "up_to_date" ? "appUpToDate" : "appUpdateUnavailable");
   const [report, setReport] = useState<UpdateReport | null>(null);
   const [checking, setChecking] = useState(false);
   const [checkFailed, setCheckFailed] = useState(false);
@@ -318,7 +358,9 @@ export default function EngineSettingsPage({
   const updateReport = async (request: Promise<UpdateReport>) => {
     setChecking(true);
     try {
-      setReport(await request);
+      const result = await request;
+      setReport(result);
+      onAutoCheckChange(result.auto_check_updates);
       setCheckFailed(false);
     } catch {
       setCheckFailed(true);
@@ -339,7 +381,7 @@ export default function EngineSettingsPage({
     setLicenseDialogId(null);
     setEngineBusy(target.id, true);
     try {
-      await installEngine(target.id, true);
+      await onInstall(target.id);
       await onRefreshEngines();
       onAppendActivity(`Installed Engine ${target.display_name} (${target.id})`);
       showToast({
@@ -831,6 +873,17 @@ export default function EngineSettingsPage({
                 </HStack>
               )}
 
+              {isEngineCategory && operations.length > 0 && (
+                <VStack gap={2}>
+                  <Banner status="info" title={t("activeOperations").replace("{count}", String(operations.length))} />
+                  {operations.map(op => (
+                    <OperationProgress key={op.operation_id} operation={op}
+                      name={engines.find(engine => engine.id === op.engine_id)?.display_name ?? op.engine_id ?? undefined}
+                      cancelling={cancelling.has(op.operation_id)} onCancelling={onCancelling} />
+                  ))}
+                </VStack>
+              )}
+
               {!isTauriRuntime() && (
                 <Banner
                   status="info"
@@ -1034,11 +1087,19 @@ export default function EngineSettingsPage({
                 <Divider />
                 <VStack gap={2} style={rowPadding}>
                   <HStack gap={4} wrap="wrap" vAlign="center">
+                    <Text>Hinomo Studio {currentAppVersionLabel(appUpdate)}</Text>
+                    <Text type="supporting">{appStatus}</Text>
+                    <Button size="sm" variant="secondary" label={t("checkAppUpdate")}
+                      isLoading={appChecking} isDisabled={!isTauriRuntime() || appChecking || checking || portable.running}
+                      onClick={onCheckAppUpdate} />
+                    {hasNewAppVersion && <PortableUpdate control={portable} />}
+                  </HStack>
+                  <HStack gap={4} wrap="wrap" vAlign="center">
                     <Button size="sm" variant="secondary" icon={<Icon icon={ArrowPathIcon} size="xsm" />}
                       label={t("checkUpdates")} isLoading={checking} isDisabled={!isTauriRuntime() || checking}
                       onClick={() => void updateReport(checkEngineUpdates(privateMode, true))} />
-                    <Switch label={t("autoCheckUpdates")} value={!privateMode && (report?.auto_check_updates ?? true)}
-                      isDisabled={privateMode || checking || !isTauriRuntime()}
+                    <Switch label={t("autoCheckUpdates")} value={!privateMode && (appUpdate?.auto_check_updates ?? report?.auto_check_updates ?? true)}
+                      isDisabled={privateMode || checking || appChecking || portable.running || !isTauriRuntime()}
                       onChange={enabled => void updateReport(setAutoCheckUpdates(enabled))} />
                     <Switch label={t("showPlanned")} value={showPlanned} onChange={setShowPlanned} />
                   </HStack>
@@ -1047,9 +1108,9 @@ export default function EngineSettingsPage({
                 </VStack>
                 <Divider />
                 {filteredEngines.map((engine) => {
-                  const isBusy = Boolean(busyEngineIds[engine.id]);
+                  const engineOps = operations.filter(op => op.engine_id === engine.id);
+                  const isBusy = Boolean(busyEngineIds[engine.id]) || engineOps.length > 0;
                   const pathBusy = pathsLocked(engine.id);
-                  const progress = installProgress[engine.id];
                   const isByobExpanded = expandedByobId === engine.id;
                   const experimental = engine.id === "watermark-diffueraser";
                   const update = checkFailed ? undefined : report?.engines[engine.id];
@@ -1082,10 +1143,6 @@ export default function EngineSettingsPage({
                               <>
                               <Text type="body">
                                 {t("runtime")} · {t(engine.installed ? "installed" : "uninstalled")} · {formatBytes(engine.disk_bytes)}
-                              </Text>
-                              <Text type="body">
-                                {t("weights")} · {t(engine.weights_ready ? "ready" : engine.weights_bytes > 0 ? "incomplete" : "missing")}
-                                {" · " + formatBytes(engine.weights_bytes)} <HelpHint topic="weightsHint" />
                               </Text>
                               {experimental && (
                                 <Text type="supporting" color="secondary">
@@ -1205,18 +1262,11 @@ export default function EngineSettingsPage({
                             }
                           />
                         )}
-                        {isBusy && progress && (
-                          <VStack gap={1}>
-                            <ProgressBar
-                              label={`Installing ${engine.display_name}`}
-                              isIndeterminate
-                              isLabelHidden
-                            />
-                            <Text type="supporting" color="secondary">
-                              {progress.phase}: {progress.message}
-                            </Text>
-                          </VStack>
-                        )}
+                        {engineOps.map(op => (
+                          <OperationProgress key={op.operation_id} operation={op}
+                            cancelling={cancelling.has(op.operation_id)} onCancelling={onCancelling} />
+                        ))}
+                        <EngineStorageActions engine={engine} busy={isBusy || pathBusy || hasActiveOperation || hasActiveJob} onRefresh={onRefreshEngines} />
 
                         {engine.byob && isByobExpanded && (
                           <VStack gap={3}>
@@ -1500,13 +1550,7 @@ export default function EngineSettingsPage({
               <Text type="supporting" color="secondary">
                 {t("minVram")} · {licenseDialogEngine.min_vram_mb} MB
               </Text>
-              {licenseDialogEngine.id === "mosaic-kukkiri-kiyo-ltx-v12" && (
-                <Banner
-                  status="warning"
-                  title="Large download & RAM recommendation"
-                  description="Requires approximately 17 GB of model weights download, 32 GB system RAM recommended, and acceptance of the LTX-2.x Community License."
-                />
-              )}
+              <InstallEstimates engine={licenseDialogEngine} />
               {licenseDialogEngine.paths && (
                 <>
                   <Divider />

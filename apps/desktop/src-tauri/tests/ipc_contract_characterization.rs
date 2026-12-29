@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use hinomo_core::domain::{CheckpointMode, HardwareTier};
+use hinomo_desktop::operations::OperationState;
 use hinomo_desktop::runtime::{AppRuntime, PreviewSampleInput, SubmitJobInput, VideoStageInput};
 use hinomo_media::{MediaTools, NvencCodec};
 use hinomo_runtime::{
@@ -418,5 +419,189 @@ async fn verify_private_events(configure: impl Fn(&AppRuntime, &Path)) {
         assert!(runtime(root.path()).list_jobs().unwrap().is_empty());
         check_persisted_files(&data);
         assert!(source.is_file());
+    }
+}
+
+#[tokio::test]
+async fn preview_forwards_download_and_cancels_the_entire_tree() {
+    use std::{io::Read, net::TcpListener};
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.mp4");
+    fs::write(&source, b"mock").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let script = r#"
+import socket, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+from hinomo_ipc import EngineSession
+from cli_progress import parse_cli_progress
+session = EngineSession()
+session.receive_run()
+session.emit("ready")
+port = int(sys.argv[2])
+parent = socket.create_connection(("127.0.0.1", port))
+child = subprocess.Popen([sys.executable, "-c", """
+import socket, sys, time
+client = socket.create_connection(('127.0.0.1', int(sys.argv[1])))
+print('ready', flush=True)
+time.sleep(30)
+""", str(port)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+assert child.stdout.readline().strip() == b"ready"
+done, label = parse_cli_progress("Downloading model.bin: 25%", 10, (0, ""))
+session.progress(done, 100, label)
+time.sleep(30)
+"#;
+    let data = root.path().join("data");
+    let command = EngineCommand {
+        program: std::env::var_os("HINOMO_PYTHON")
+            .unwrap_or_else(|| "python".into())
+            .into(),
+        args: vec![
+            "-B".into(),
+            "-c".into(),
+            script.into(),
+            engines().join("sdk").into_os_string(),
+            listener.local_addr().unwrap().port().to_string().into(),
+        ],
+        env: Default::default(),
+    };
+    let app = AppRuntime::new(
+        data.clone(),
+        engines(),
+        Arc::new(ReadyGpu),
+        Arc::new(MissingUv(root.path().join("unused"))),
+        MediaTools::default(),
+        Some(command),
+    )
+    .unwrap();
+    let input = serde_json::from_value(json!({
+        "source_path": source, "start_ms": 0, "end_ms": 1500,
+        "mask_regions": [[0.1,0.1,0.3,0.3]]
+    }))
+    .unwrap();
+    let mut events = Vec::new();
+    let mut sockets = Vec::new();
+    let preview = app.run_preview_sample_with_progress(input, |event| {
+        if event.phase == "downloading" && event.state == OperationState::Running {
+            assert!(event.message.contains("model.bin"));
+            assert_eq!(event.stage.as_deref(), Some("watermark_removal"));
+            assert!(app
+                .clear_engine_weights("watermark-lama".into())
+                .unwrap_err()
+                .contains("active"));
+            assert!(app.uninstall_engine("watermark-lama").is_err());
+            sockets.push(listener.accept().unwrap().0);
+            sockets.push(listener.accept().unwrap().0);
+            app.cancel_preview_sample().unwrap();
+            let snapshot = app.list_active_operations().pop().unwrap();
+            assert_eq!(snapshot.state, OperationState::Cancelling);
+            assert!(snapshot.revision > event.revision);
+        }
+        events.push(event);
+    });
+    let error = tokio::time::timeout(Duration::from_secs(12), preview)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    assert_eq!(events.last().unwrap().state, OperationState::Cancelled);
+    assert!(events
+        .windows(2)
+        .all(|pair| pair[0].revision < pair[1].revision));
+    assert_eq!(sockets.len(), 2);
+    for mut socket in sockets {
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        match socket.read(&mut [0]) {
+            Ok(0) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+            other => panic!("preview process still connected: {other:?}"),
+        }
+    }
+    assert!(app.list_active_operations().is_empty());
+    assert!(!fs::read_dir(data.join("private"))
+        .unwrap()
+        .any(|entry| entry.unwrap().path().is_dir()));
+}
+
+#[tokio::test]
+async fn active_install_blocks_clear_and_cancels_before_provisioning() {
+    let root = tempfile::tempdir().unwrap();
+    let app = runtime(root.path());
+    let id = "watermark-lama";
+    let result = app
+        .install_engine(id.into(), true, |progress| {
+            let snapshot = app.list_active_operations().pop().unwrap();
+            assert_eq!(snapshot.step_index, progress.step_index);
+            assert_eq!(snapshot.step_total, Some(4));
+            assert!(app
+                .clear_engine_weights(id.into())
+                .unwrap_err()
+                .contains("active"));
+            app.cancel_engine_install(id.into()).unwrap();
+            assert_eq!(
+                app.list_active_operations()[0].state,
+                OperationState::Cancelling
+            );
+        })
+        .await;
+    assert!(result.unwrap_err().to_lowercase().contains("cancel"));
+    assert!(app.list_active_operations().is_empty());
+    assert!(!root
+        .path()
+        .join("data/engines-env/envs/watermark-lama")
+        .exists());
+}
+
+#[test]
+fn clear_removes_only_managed_weights_and_reports_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let app = runtime(root.path());
+    let id = "upscale-seedvr2-3b";
+    let weight = "ema_vae_fp16.safetensors";
+    let managed = root.path().join("data/models").join(id);
+    let external = root.path().join("external");
+    for dir in [&managed, &external] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(weight), b"weights").unwrap();
+    }
+    app.save_engine_paths(
+        id,
+        EnginePaths {
+            custom_model_dir: Some(external.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(app.clear_engine_weights(id.into()).is_err());
+    assert_eq!(fs::read(external.join(weight)).unwrap(), b"weights");
+    app.save_engine_paths(id, EnginePaths::default()).unwrap();
+    let item = app
+        .list_engines()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == id)
+        .unwrap();
+    assert!(item.weights_managed);
+    assert_eq!(item.estimated_runtime_gb, Some(3.0));
+    assert_eq!(app.clear_engine_weights(id.into()).unwrap(), 7);
+    assert!(!managed.exists());
+    assert!(external.join(weight).exists());
+}
+
+#[test]
+fn open_folder_rejects_unknown_missing_and_injected_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let app = runtime(root.path());
+    for (id, target) in [
+        ("unknown", "weights"),
+        ("../", "runtime"),
+        ("watermark-lama", "runtime"),
+        ("watermark-lama", "../weights"),
+        ("watermark-lama", "weights /select,"),
+    ] {
+        assert!(app.open_engine_folder(id.into(), target.into()).is_err());
     }
 }

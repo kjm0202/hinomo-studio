@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { RecoveryGuidance, usePortableUpdate } from "./components/PortableUpdate";
+import { isActiveOperation, mergeOperationEvent, reconcileActiveOperations, type OperationMap } from "./lib/operationState";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AppShell } from "@astryxdesign/core/AppShell";
 import { Button } from "@astryxdesign/core/Button";
 import { Banner } from "@astryxdesign/core/Banner";
@@ -7,7 +9,7 @@ import { VStack } from "@astryxdesign/core/Layout";
 import { formatFfmpegProgress, translate, type MessageKey } from "./lib/i18n";
 import { LanguageContext } from "./lib/language";
 import { readPreferences, updatePreferences } from "./lib/preferences";
-import { createEngineCatalog } from "./lib/engineSettings";
+import { createEngineCatalog, settingsDestination, type SettingsDestination, type SettingsTarget } from "./lib/engineSettings";
 import { createPowerCountdown } from "./lib/powerCountdown";
 import { cancelPowerAction, onPowerCountdown, schedulePowerAction } from "./lib/tauriBridge";
 import type { PowerCountdownEvent } from "./lib/types";
@@ -22,6 +24,9 @@ import {
 } from "@heroicons/react/24/outline";
 import { applyJobProgressEvent, mergeJobSummary } from "./lib/jobState";
 import {
+  checkAppUpdate,
+  confirmPortableHealth,
+  dismissAppUpdate,
   getFfmpegStatus,
   installFfmpeg,
   isTauriRuntime,
@@ -32,18 +37,24 @@ import {
   listTranslationProfiles,
   subscribeFfmpegInstallProgress,
   subscribeInstallProgress,
+  listenPreviewProgress,
+  listActiveOperations,
+  installEngine,
   subscribeJobProgress,
   syncPrivateMode,
 } from "./lib/tauriBridge";
 import type {
+  AppUpdate,
   EngineCatalogItem,
-  EngineInstallProgressEvent,
+  OperationSnapshot,
   FfmpegInstallProgressEvent,
   FfmpegStatus,
   JobSummary,
   TermDictionary,
   TranslationProfileView,
 } from "./lib/types";
+import { appUpdateResult, checkPortableStartup, sessionDismissal, type AppUpdateState, type PortableStartup } from "./lib/appUpdate";
+import { AppUpdateBanner } from "./components/AppUpdateBanner";
 import EngineSettingsPage from "./pages/EngineSettingsPage";
 import HelpPage from "./pages/HelpPage";
 import WorkbenchPage from "./pages/WorkbenchPage";
@@ -51,6 +62,16 @@ import WorkbenchPage from "./pages/WorkbenchPage";
 type AppRoute = "workbench" | "engines" | "help";
 
 export default function App() {
+  const [startup, setStartup] = useState<PortableStartup>("checking");
+  const confirmation = useRef<Promise<PortableStartup> | null>(null);
+  useEffect(() => {
+    confirmation.current ??= checkPortableStartup(confirmPortableHealth);
+    void confirmation.current.then(setStartup);
+  }, []);
+  return startup === "checking" ? null : <AppView startup={startup} />;
+}
+
+function AppView({ startup }: { startup: PortableStartup }) {
   const [language, setLanguage] = useState(() => readPreferences().language);
   const [countdown, setCountdown] = useState<PowerCountdownEvent | null>(null);
   const [powerEventsReady, setPowerEventsReady] = useState(false);
@@ -64,6 +85,7 @@ export default function App() {
   }, [language]);
 
   useEffect(() => {
+    if (startup !== "ready") return;
     let active = true;
     const subscription = onPowerCountdown((event) => {
       if (!active) return;
@@ -83,7 +105,7 @@ export default function App() {
       active = false;
       void subscription.then((unlisten) => unlisten());
     };
-  }, [power]);
+  }, [power, startup]);
 
   const cancelCountdown = async () => {
     try {
@@ -95,6 +117,11 @@ export default function App() {
   };
 
   const [route, setRoute] = useState<AppRoute>("workbench");
+  const [settings, setSettings] = useState<SettingsDestination>({ category: "all" });
+  const openEngineSettings = (target?: SettingsTarget) => {
+    setSettings(previous => settingsDestination(previous.category, target));
+    setRoute("engines");
+  };
   const [engines, setEngines] = useState<EngineCatalogItem[]>([]);
   const [enginesLoaded, setEnginesLoaded] = useState(false);
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
@@ -103,12 +130,104 @@ export default function App() {
   const [isInstallingFfmpeg, setIsInstallingFfmpeg] = useState(false);
   const [ffmpegError, setFfmpegError] = useState("");
   const [jobs, setJobs] = useState<JobSummary[]>([]);
+  const hasActiveJob = jobs.some(job => job.state === "running" || job.state === "queued");
   const [translationProfiles, setTranslationProfiles] = useState<TranslationProfileView[]>([]);
   const [termDictionaries, setTermDictionaries] = useState<TermDictionary[]>([]);
   const [privateMode, setPrivateMode] = useState(false);
-  const [installProgress, setInstallProgress] = useState<
-    Record<string, EngineInstallProgressEvent>
-  >({});
+  const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
+  const [appChecking, setAppChecking] = useState(false);
+  const initialCheck = useRef<Promise<AppUpdate> | null>(null);
+  const appRequest = useRef(0);
+  const sessionDismissedTag = useRef("");
+
+  useEffect(() => {
+    if (startup !== "ready" || privateMode || initialCheck.current) return;
+    const request = ++appRequest.current;
+    setAppChecking(true);
+    initialCheck.current = checkAppUpdate(privateMode, false);
+    void initialCheck.current.then(result => {
+      if (request === appRequest.current) setAppUpdate(result);
+    }).catch(() => {
+      if (request === appRequest.current) setAppUpdate(null);
+    }).finally(() => {
+      if (request === appRequest.current) setAppChecking(false);
+    });
+  }, [privateMode, startup]);
+
+  const onCheckAppUpdate = async () => {
+    const request = ++appRequest.current;
+    setAppChecking(true);
+    try {
+      const result = await checkAppUpdate(privateMode, true);
+      if (request === appRequest.current) {
+        setAppUpdate(appUpdateResult(result, privateMode, sessionDismissedTag.current));
+      }
+    } catch {
+      if (request === appRequest.current) {
+        setAppUpdate(previous => previous && { ...previous, status: "unavailable" });
+      }
+    } finally {
+      if (request === appRequest.current) setAppChecking(false);
+    }
+  };
+
+  const onDismissAppUpdate = async (latestTag: string) => {
+    const local = sessionDismissal(appUpdate, privateMode);
+    if (local) {
+      sessionDismissedTag.current = latestTag;
+      setAppUpdate(local);
+      return;
+    }
+    const request = ++appRequest.current;
+    setAppChecking(true);
+    try {
+      const result = await dismissAppUpdate(latestTag);
+      if (request === appRequest.current) setAppUpdate(result);
+    } finally {
+      if (request === appRequest.current) setAppChecking(false);
+    }
+  };
+  const [operationMap, setOperationMap] = useState<OperationMap>(new Map());
+  const [pendingInstalls, setPendingInstalls] = useState<Record<string, OperationSnapshot>>({});
+  const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
+  const onCancelling = (id: string, pending: boolean) => {
+    setCancelling(previous => {
+      const next = new Set(previous);
+      if (pending) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+  const operations = Array.from(operationMap.values()).filter(isActiveOperation);
+  for (const pending of Object.values(pendingInstalls)) {
+    if (!operations.some(op => op.engine_id === pending.engine_id && op.kind === "install")) {
+      operations.push(pending);
+    }
+  }
+  const portable = usePortableUpdate(appUpdate, privateMode, appChecking,
+    hasActiveJob || operations.length > 0 || isInstallingFfmpeg || countdown !== null, startup);
+  const operationProps = { operations, cancelling, onCancelling };
+
+  const clearPendingInstall = (engineId: string) => {
+    setPendingInstalls(previous => {
+      if (!previous[engineId]) return previous;
+      const next = { ...previous };
+      delete next[engineId];
+      return next;
+    });
+  };
+  const startInstall = async (engineId: string) => {
+    const pending: OperationSnapshot = {
+      operation_id: `pending:${engineId}`, revision: 0, kind: "install", engine_id: engineId,
+      state: "running", phase: "", message: "", started_at_unix_ms: Date.now(),
+    };
+    setPendingInstalls(previous => ({ ...previous, [engineId]: pending }));
+    try {
+      await installEngine(engineId, true);
+    } finally {
+      clearPendingInstall(engineId);
+    }
+  };
   const [activityLog, setActivityLog] = useState<string[]>([]);
 
   const appendActivity = useCallback((message: string) => {
@@ -117,9 +236,12 @@ export default function App() {
   }, []);
 
   const changePrivateMode = useCallback((enabled: boolean) => {
+    if (portable.running) return;
     void syncPrivateMode(enabled).catch(error => appendActivity(String(error)));
+    appRequest.current++;
+    setAppChecking(false);
     setPrivateMode(enabled);
-  }, [appendActivity]);
+  }, [appendActivity, portable.running]);
 
   const [pathLocks, setPathLocks] = useState<ReadonlySet<string>>(new Set());
   const [{ refresh: refreshEngines, changePaths }] = useState(() =>
@@ -178,16 +300,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (portable.recovery) return;
     void refreshEngines();
     void refreshFfmpeg();
     void refreshJobs();
     void refreshProfiles();
     void refreshDictionaries();
-  }, [refreshEngines, refreshFfmpeg, refreshJobs, refreshProfiles, refreshDictionaries]);
+  }, [portable.recovery, refreshEngines, refreshFfmpeg, refreshJobs, refreshProfiles, refreshDictionaries]);
 
   useEffect(() => {
+    if (portable.recovery) return;
     let active = true;
-    let unlistenInstall: (() => void) | undefined;
+    const unlistenOperations: (() => void)[] = [];
     let unlistenJob: (() => void) | undefined;
     let unlistenFfmpeg: (() => void) | undefined;
 
@@ -202,17 +326,41 @@ export default function App() {
       }
     });
 
-    void subscribeInstallProgress((event) => {
+    const receive = (event: OperationSnapshot) => {
       if (!active) return;
-      setInstallProgress((prev) => ({ ...prev, [event.engine_id]: event }));
-      appendActivity(`Engine ${event.engine_id} [${event.phase}]: ${event.message}`);
-    }).then((unlisten) => {
-      if (active) {
-        unlistenInstall = unlisten;
-      } else {
-        unlisten();
+      setOperationMap(previous => mergeOperationEvent(previous, event));
+      if (!isActiveOperation(event)) {
+        onCancelling(event.operation_id, false);
+        void refreshEngines().catch(error => appendActivity(String(error)));
       }
-    });
+    };
+    const register = (subscription: Promise<() => void>) => subscription.then(unlisten => {
+      if (active) unlistenOperations.push(unlisten);
+      else unlisten();
+    }).catch(error => appendActivity(String(error)));
+
+    void Promise.all([
+      register(subscribeInstallProgress(event => {
+        if (!active) return;
+        appendActivity(`Engine ${event.engine_id} [${event.phase}]: ${event.message}`);
+        if (event.operation_id && event.revision != null) {
+          clearPendingInstall(event.engine_id);
+          receive({ ...event, operation_id: event.operation_id, revision: event.revision,
+            kind: event.kind ?? "install", state: event.state ?? "running" });
+        } else {
+          setPendingInstalls(previous => {
+            const pending = previous[event.engine_id];
+            if (!pending) return previous;
+            return { ...previous, [event.engine_id]: { ...pending, phase: event.phase, message: event.message } };
+          });
+        }
+      })),
+      register(listenPreviewProgress(event => receive({ ...event, kind: "preview" }))),
+    ]).then(async () => {
+      if (!active) return;
+      const snapshots = await listActiveOperations();
+      if (active) setOperationMap(previous => reconcileActiveOperations(previous, snapshots));
+    }).catch(error => appendActivity(String(error)));
 
     void subscribeJobProgress((event) => {
       if (!active) return;
@@ -230,11 +378,11 @@ export default function App() {
 
     return () => {
       active = false;
-      unlistenInstall?.();
+      unlistenOperations.forEach(unlisten => unlisten());
       unlistenJob?.();
       unlistenFfmpeg?.();
     };
-  }, [appendActivity]);
+  }, [portable.recovery, appendActivity, refreshEngines]);
 
   const handleJobSubmitted = useCallback(
     (summary: JobSummary) => {
@@ -282,7 +430,7 @@ export default function App() {
                   label={t("engines")}
                   icon={<Icon icon={Cog6ToothIcon} size="sm" />}
                   isSelected={route === "engines"}
-                  onClick={() => setRoute("engines")}
+                  onClick={() => openEngineSettings()}
                 />
                 <TopNavItem
                   label={t("help")}
@@ -327,7 +475,8 @@ export default function App() {
         }
       >
         <VStack height="100%" gap={0}>
-          {route !== "engines" && ffmpegStatus && !ffmpegStatus.available && (
+          <AppUpdateBanner onDismiss={onDismissAppUpdate} portable={portable} busy={appChecking || portable.running} />
+          {!portable.recovery && route !== "engines" && ffmpegStatus && !ffmpegStatus.available && (
             <Banner
               status="warning"
               title={t("ffmpegMissingTitle")}
@@ -380,11 +529,13 @@ export default function App() {
               endContent={<Button label={t("cancel")} onClick={cancelCountdown} />}
             />
           )}
-          <VStack
+          {portable.recovery && route === "workbench" && <RecoveryGuidance title={t("workbench")} />}
+          {!portable.recovery && <VStack
             height="100%"
             style={{ minHeight: 0, display: route === "workbench" ? undefined : "none" }}
           >
             <WorkbenchPage
+              {...operationProps}
               isVisible={route === "workbench"}
               engines={engines}
               enginesLoaded={enginesLoaded}
@@ -399,14 +550,25 @@ export default function App() {
               onJobSubmitted={handleJobSubmitted}
               onJobResumed={handleJobResumed}
               onRefreshJobs={refreshJobs}
-              onOpenEngineSettings={() => setRoute("engines")}
+              onOpenEngineSettings={openEngineSettings}
               onAppendActivity={appendActivity}
             />
-          </VStack>
+          </VStack>}
           {route === "help" && <HelpPage />}
           {route === "engines" && (
             <EngineSettingsPage
+              hasActiveJob={hasActiveJob}
+              activeCategory={settings.category}
+              setActiveCategory={category => setSettings({ category })}
+              initialEngineId={settings.engineId}
               privateMode={privateMode}
+              appUpdate={portable.release}
+              appChecking={appChecking}
+              portable={portable}
+              onCheckAppUpdate={onCheckAppUpdate}
+              onAutoCheckChange={enabled => setAppUpdate(previous =>
+                previous && { ...previous, auto_check_updates: enabled }
+              )}
               engines={engines}
               ffmpegStatus={ffmpegStatus}
               ffmpegProgress={ffmpegProgress}
@@ -416,7 +578,8 @@ export default function App() {
               onRefreshFfmpeg={refreshFfmpeg}
               translationProfiles={translationProfiles}
               termDictionaries={termDictionaries}
-              installProgress={installProgress}
+              {...operationProps}
+              onInstall={startInstall}
               onRefreshEngines={refreshEngines}
               pathLocks={pathLocks}
               onChangePaths={changePaths}

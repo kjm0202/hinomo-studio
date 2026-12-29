@@ -501,37 +501,42 @@ impl MediaTools {
         })
     }
 
+    pub fn frame_png_command(
+        &self,
+        source: &Path,
+        seek_ms: u64,
+    ) -> Result<MediaCommand, MediaError> {
+        if source.as_os_str().is_empty() {
+            return Err(MediaError::InvalidDestination);
+        }
+        let mut args = strings(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if seek_ms > 0 {
+            args.extend(strings(["-ss", &seconds(seek_ms)]));
+        }
+        args.push("-i".into());
+        args.push(source.as_os_str().into());
+        args.extend(strings([
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ]));
+        Ok(MediaCommand {
+            program: self.ffmpeg.clone(),
+            args,
+        })
+    }
+
     pub fn extract_frame_png(
         &self,
         source: &Path,
         timestamp_ms: u64,
     ) -> Result<Vec<u8>, MediaError> {
-        const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-        if source.as_os_str().is_empty() {
-            return Err(MediaError::InvalidDestination);
-        }
-        let run = |seek_ms: u64| -> Result<Vec<u8>, MediaError> {
-            let mut args = strings(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-            if seek_ms > 0 {
-                args.extend(strings(["-ss", &seconds(seek_ms)]));
-            }
-            args.push("-i".into());
-            args.push(source.as_os_str().into());
-            args.extend(strings([
-                "-frames:v",
-                "1",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "-",
-            ]));
-            let output = MediaCommand {
-                program: self.ffmpeg.clone(),
-                args,
-            }
-            .output()?;
-            Ok(output.stdout)
+        let run = |seek_ms| -> Result<Vec<u8>, MediaError> {
+            Ok(self.frame_png_command(source, seek_ms)?.output()?.stdout)
         };
         let bytes = run(timestamp_ms)?;
         let bytes = if bytes.is_empty() && timestamp_ms > 0 {
@@ -539,6 +544,11 @@ impl MediaTools {
         } else {
             bytes
         };
+        Self::validate_frame_png(bytes)
+    }
+
+    pub fn validate_frame_png(bytes: Vec<u8>) -> Result<Vec<u8>, MediaError> {
+        const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
         if !bytes.starts_with(PNG_SIGNATURE) {
             return Err(MediaError::InvalidArtifact("extracted frame is not a PNG"));
         }

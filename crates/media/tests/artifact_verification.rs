@@ -6,6 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -30,12 +31,16 @@ impl Fixtures {
     fn new() -> Option<Self> {
         Self::require_tool(Path::new("ffmpeg"), "-version")?;
         Self::require_tool(Path::new("ffprobe"), "-version")?;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("hinomo-verify-{}-{nonce}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "hinomo-verify-{}-{nonce}-{sequence}",
+            std::process::id()
+        ));
         fs::create_dir(&path).unwrap();
         Some(Self(path))
     }

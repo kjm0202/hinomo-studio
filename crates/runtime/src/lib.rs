@@ -37,6 +37,7 @@ pub mod installer;
 pub mod keyring;
 pub mod persistence;
 pub mod pipeline;
+pub mod portable;
 pub mod power;
 pub mod privacy;
 pub mod scheduler;

@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.2.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -52,10 +52,12 @@
 
 Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비해 주세요. 영상을 출력하려면 GPU와 FFmpeg 모두 NVENC를 지원해야 하며, 앱은 `nvidia-smi`로 GPU를 감지합니다. PATH에 `ffmpeg`와 `ffprobe`가 없어도 앱 실행 후 상단 안내 배너나 엔진 설정에서 **FFmpeg 자동 설치** 버튼으로 내려받아 체크섬을 검증한 뒤 바로 사용할 수 있습니다. 자동 설치 시 두 파일은 앱 데이터 폴더의 `<data_dir>/tools/ffmpeg/bin`에 저장됩니다. 수동으로 준비할 때는 `ffmpeg.exe`와 `ffprobe.exe`를 모두 해당 위치에 넣거나 두 파일이 있는 폴더를 `PATH`에 추가해 주세요.
 
+**v1.2.3 이하에서 업그레이드하는 경우** 앱을 종료하고 처음 한 번은 v1.3.0을 수동으로 설치하세요. 새 폴더에 압축을 풀고 기존 데이터는 보존하세요. v1.3.0부터는 이후 서명된 버전을 업데이트 배너에서 설치할 수 있습니다.
+
 1. ZIP과 `.sha256` 파일을 같은 폴더에 내려받아 주세요. 해당 폴더에서 다음 명령을 실행하고 결과가 `True`인지 확인해 주세요.
 
 ```powershell
-$zip = 'HinomoStudio-v1.2.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.3.0-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -113,6 +115,8 @@ Hinomo Studio/
 |       |   |-- lib/
 |       |   |   `-- __tests__/
 |       |   |-- pages/
+|       |   |   |-- WorkbenchPage.tsx
+|       |   |   `-- workbench/
 |       |   |-- App.tsx
 |       |   `-- main.tsx
 |       |-- src-tauri/
@@ -120,7 +124,7 @@ Hinomo Studio/
 |       |   |-- src/
 |       |   |   |-- lib.rs
 |       |   |   |-- main.rs
-|       |   |   `-- runtime.rs
+|       |   |   `-- runtime/
 |       |   |-- tests/
 |       |   |-- build.rs
 |       |   |-- Cargo.toml
@@ -146,8 +150,9 @@ Hinomo Studio/
 |   |   `-- tests/
 |   `-- runtime/
 |       |-- Cargo.toml
+|       |-- build.rs
 |       |-- src/                 (catalog, installer, keyring, persistence,
-|       |                         pipeline, power, privacy, scheduler,
+|       |                         pipeline, portable, power, privacy, scheduler,
 |       |                         supervisor, translate, updates)
 |       `-- tests/
 |-- docs/
@@ -160,13 +165,15 @@ Hinomo Studio/
 |   |-- M6-RELEASE-CHECKLIST.md
 |   |-- RELEASE-NOTES-v1.0.0.md
 |   |-- RELEASE-NOTES-v1.1.0.md
-|   `-- RELEASE-NOTES-v1.2.0.md
+|   `-- RELEASE-NOTES-v1.3.0.md
 |-- engines/
 |   |-- mosaic-kukkiri-kiyo-ltx-v12/
 |   |-- mosaic-kukkiri-kiyo-v4/
 |   |-- sdk/
+|   |   |-- cli_progress.py
 |   |   |-- hinomo_ipc.py
 |   |   |-- seedvr2_runner.py
+|   |   |-- test_cli_progress.py
 |   |   |-- test_watermark_detect.py
 |   |   |-- upscale_weights.json
 |   |   `-- watermark_detect.py
@@ -181,7 +188,10 @@ Hinomo Studio/
 |   `-- watermark-propainterx/
 |-- scripts/
 |   |-- check-runtime-notices.py
-|   `-- package-portable-zip.ps1
+|   |-- package-portable-zip.ps1
+|   |-- portable-files.txt
+|   |-- sign-update.mjs
+|   `-- update-keys.json
 |-- tests/
 |   `-- fixtures/
 |       |-- lama_video_tool.py
@@ -240,7 +250,14 @@ Hinomo Studio/
 - **설치 위치** — 두 엔진 모두 설치 창이나 엔진 설정에서 기본 추천 경로를 변경하거나 기존 폴더를 연결할 수 있습니다. 소스 경로는 각각 `HINOMO_SEEDVR2_DIR`과 `HINOMO_PROPAINTERX_DIR` 환경변수가 UI에 저장한 경로보다 우선합니다.
 - **DiffuEraser (실험적)** — 호환 Diffusers 모델을 직접 준비해 주세요. `model_index.json`과 safetensors 가중치를 포함한 폴더를 `<data_dir>/models/watermark-diffueraser/`에 두거나 GUI에서 모델 폴더를 선택합니다.
 - **NVIDIA RTX Video SDK (BYOB, 고급 옵션)** — MPC-BE 등에서 실시간 업스케일링으로 재생할 때는 필요 없습니다. 파일을 재인코딩할 때만 선택적으로 등록해 주세요.
+- **Hinomo Studio 업데이트** — 엔진 설정에서 직접 새 버전을 확인하거나 자동 확인을 켜세요. 작업·미리보기·설치가 끝나고 전원 예약이 없을 때 **지금 업데이트**를 누르면 앱이 Ed25519 서명과 ZIP·개별 파일의 SHA-256을 검증합니다. 도우미가 관리 파일을 백업하고 교체한 뒤 새 앱의 정상 기동을 확인합니다. 기동에 실패하면 새 프로세스의 종료를 확인한 뒤 자동으로 이전 버전을 복원합니다. 프라이빗 모드에서는 자동 조회와 앱 내 교체를 차단하고 수동 조회 결과를 메모리에만 보관합니다. 검증에 실패한 버전은 설치하지 마세요.
 - **업스트림 업데이트 알림** — 엔진 설정에서 kukkiri, SeedVR2, ProPainterX, FlashVSR+의 새 커밋을 확인하고 변경 내역 링크를 열거나 현재 검증 버전을 유지할 수 있습니다. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회만 허용합니다.
+
+### v1.3.0 안정성 개선
+
+- 데스크톱 런타임, 스케줄러, 작업대를 작업 관리·자원 검사·편집 기능별 모듈로 분리했습니다.
+- 하위 프로세스까지 종료됐는지 확인한 뒤 GPU를 다시 사용하고 임시 파일을 정리합니다. 작업·출력 폴더가 있는 각 볼륨에서 자막은 16 MiB, 영상은 256 MiB 이상의 여유 공간을 확인합니다.
+- 업데이트가 중단되면 설치 폴더를 옮겨도 미완료 마커가 함께 이동합니다. 마커와 백업을 보존하세요. 안전한 복구를 확인할 수 없으면 작업을 차단하고 복구 절차를 안내합니다.
 
 ### 하드웨어 등급과 추천 설정
 
@@ -268,34 +285,35 @@ Windows에서 Git, Rust/Cargo MSVC 도구 체인, Node.js와 npm을 준비해 �
 ```powershell
 Push-Location apps/desktop
 npm.cmd ci
-node --experimental-strip-types --test src/lib/__tests__/*.test.ts
+npm.cmd test
 npm.cmd run build
 npx.cmd astryx doctor --built dist
 Pop-Location
 $env:HINOMO_PYTHON = (Get-Command python).Source
-python -m unittest discover -s engines/sdk -p "test_watermark_detect.py" -v
-python scripts/check-runtime-notices.py
+python -B -m unittest discover -s engines/sdk -p "test_*.py" -v
+python -B scripts/check-runtime-notices.py
+$env:HINOMO_STRICT_TESTS = "1"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build -p hinomo-desktop --release --locked --features custom-protocol
 ```
 
-배포용 ZIP을 만들려면 저장소 루트에서 [패키징 스크립트](scripts/package-portable-zip.ps1)를 실행해 주세요. 스크립트는 `Cargo.toml`에서 버전을 읽고 기본적으로 `dist/release/`에 결과를 저장합니다. `-Version`과 `-OutputDir`로 버전과 출력 위치를 바꿀 수 있습니다. 기존 `apps/desktop/dist/`를 사용하려면 `-SkipFrontendBuild`를 지정해 주세요. 이 경우에도 Astryx doctor 검사는 실행됩니다.
+저장소 루트에서 [패키징 스크립트](scripts/package-portable-zip.ps1)를 실행하세요. 기본값은 워크스페이스 버전과 `dist/release/`입니다. `-OutputDir`로 출력 폴더를 바꿀 수 있습니다. `-SkipFrontendBuild`는 기존 `apps/desktop/dist/`를 재사용하고 Astryx doctor 검사를 실행합니다. `-Version`은 서명하지 않는 빌드에만 사용할 수 있습니다.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 33개 파일과 SHA-256도 확인합니다.
+스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 34개 파일과 SHA-256도 확인합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
 
 ## 검증 범위 및 플랫폼 지원
 
-Windows 11과 NVIDIA RTX 5070 Ti(16 GB) 환경에서 콘솔 창 없이 앱을 단독으로 실행해 보았습니다. 언어 전환, 도움말과 툴팁, GPU 감지와 프리셋, 엔진 표시와 라이선스 동의 안내를 직접 확인했습니다. 영상을 불러와 분할 비교를 진행하고, 짧은 영상을 출력해 오디오 재생까지 확인했습니다.
+자동화 검사는 Node 49건(`npm test`), Python SDK 32건(`test_*.py`), Windows Rust 318건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 295건을 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 22건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
 
-실행 중 GUI에서 작업 취소, 프라이빗 모드의 전체 흐름, 전원 제어 카운트다운과 취소는 자동화 검사만 진행했습니다. 검사에서 제외한 `m2_e2e_real_lama`와 Linux CUDA 실행은 실제 환경에서 아직 확인하지 못했습니다. Linux와의 구조적 호환성은 유지하고 있습니다.
+런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개를 고지 목록과 대조합니다. 실제 검증 결과와 미확인 범위는 릴리스 노트에서 확인할 수 있습니다.
 
-[릴리스 노트](docs/RELEASE-NOTES-v1.2.0.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
+[릴리스 노트](docs/RELEASE-NOTES-v1.3.0.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
 
 ## 라이선스 및 제3자 고지
 

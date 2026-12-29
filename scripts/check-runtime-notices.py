@@ -19,17 +19,24 @@ def main():
     notices = (ROOT / "THIRD-PARTY-NOTICES.md").read_text(encoding="utf-8")
     inventory = notices.split("## Runtime Inventory")[1].split("## License texts")[0]
     listed = []
+    mpl = []
     for license_name, count, links in re.findall(r"^\| ([^|]+) \| (\d+) \| (.+) \|$", inventory, re.M):
         items = re.findall(r"\[([^ ]+) ([^\]]+)\]\(https://crates\.io/crates/\1/\2\)", links)
         if len(items) != int(count):
             raise SystemExit(f"Invalid links or count for {license_name}")
         listed.extend(items)
+        if license_name == "MPL-2.0":
+            mpl.extend(items)
     missing, extra = packages - set(listed), set(listed) - packages
     print(f"Windows MSVC external={len(packages)} inventory={len(listed)} missing={len(missing)} extra={len(extra)}")
     if missing or extra or len(listed) != len(packages):
         raise SystemExit(f"Inventory mismatch or duplicates. Missing {sorted(missing)}, extra {sorted(extra)}")
     if f"| Rust runtime | {len(packages)} external crates |" not in notices:
         raise SystemExit("Incorrect runtime total")
+    if len(mpl) != 1 or f"One Rust runtime crate, `{' '.join(mpl[0])}`, uses MPL-2.0" not in notices:
+        raise SystemExit("Incorrect MPL-2.0 runtime attribution")
+    if f"The other {len(packages) - len(mpl)} Rust crates," not in notices:
+        raise SystemExit("Incorrect permissive Rust crate count")
     for credit in ("Copyright (c) 2014 Mathijs van de Nes", "(C) 2024 Trifecta Tech Foundation"):
         if credit not in notices:
             raise SystemExit(f"Missing copyright notice for {credit}")

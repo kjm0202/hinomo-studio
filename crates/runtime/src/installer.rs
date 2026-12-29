@@ -1,3 +1,13 @@
+pub mod weights;
+#[cfg(test)]
+use weights::{check_weight_set, propainter_weights, upscale_status};
+pub use weights::{
+    engine_weights_status, local_weights_status, EngineFolderKind, WeightsState, WeightsStatus,
+};
+pub mod progress;
+use progress::Reporter;
+pub use progress::{InstallPhase, InstallProgress, ProgressScope};
+use tokio_util::sync::CancellationToken;
 pub(crate) mod sources;
 use crate::{
     catalog::{CatalogEntry, EngineCatalog},
@@ -209,8 +219,12 @@ pub enum InstallerError {
     AlreadyInstalled,
     #[error("Engine is not installed")]
     NotInstalled,
+    #[error("installation cancelled")]
+    Cancelled,
     #[error("another install or uninstall of this Engine is in progress")]
     Busy,
+    #[error("weights are not managed by this application")]
+    UnmanagedWeights,
     #[error("path is not an installer-owned directory")]
     PathEscape,
     #[error("Source and model folders overlap: {0} and {1}")]
@@ -253,21 +267,6 @@ pub struct EngineInstallStatus {
     pub non_commercial: bool,
     pub byob: bool,
     pub byob_path: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InstallPhase {
-    PreparingUv,
-    CreatingEnvironment,
-    InstallingPackages,
-    Finalizing,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct InstallProgress {
-    pub phase: InstallPhase,
-    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -398,13 +397,10 @@ impl UvProvider for GithubUvProvider {
         if sha256_hex(&archive) != expected {
             return Err(InstallerError::Download("uv checksum mismatch".into()));
         }
-        let staging = destination
-            .parent()
-            .ok_or(InstallerError::PathEscape)?
-            .join(format!(".uv-extract-{}", Uuid::new_v4()));
-        let extracted = extract_uv(&staging, &asset, &archive, destination).await;
-        let _ = fs::remove_dir_all(&staging);
-        extracted
+        let staging = tempfile::Builder::new()
+            .prefix(".uv-extract-")
+            .tempdir_in(destination.parent().ok_or(InstallerError::PathEscape)?)?;
+        extract_uv(staging.path(), &asset, &archive, destination).await
     }
 }
 
@@ -774,301 +770,6 @@ pub(crate) fn apply_kukkiri_windows_cuda_runtime_dll(venv: &Path) -> Result<bool
     Ok(true)
 }
 
-#[derive(Debug)]
-pub struct WeightsStatus {
-    pub weights_ready: bool,
-    pub weights_bytes: u64,
-    pub weights_path: Option<PathBuf>,
-    pub weights_note: String,
-}
-
-fn model_bytes(path: &Path, depth: u8) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if is_link(&meta) {
-        return 0;
-    }
-    if meta.is_file() {
-        return match path.extension().and_then(OsStr::to_str) {
-            Some(
-                "pth" | "pt" | "safetensors" | "bin" | "ckpt" | "onnx" | "jit" | "torchscript",
-            ) => meta.len(),
-            _ => 0,
-        };
-    }
-    if depth == 0 {
-        return 0;
-    }
-    fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| model_bytes(&entry.path(), depth - 1))
-        .sum()
-}
-
-fn cached_speech_model(repo: &str) -> Option<WeightsStatus> {
-    let hub = std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HF_HOME").map(|p| PathBuf::from(p).join("hub")))
-        .or_else(|| std::env::home_dir().map(|p| p.join(".cache/huggingface/hub")))?;
-    let root = hub.join(repo);
-    let revision = fs::read_to_string(root.join("refs/main")).ok()?;
-    let rev = revision.trim();
-    if rev.is_empty() || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let model = root.join("snapshots").join(rev).join("model.bin");
-    let actual = model.canonicalize().ok()?;
-    let metadata = actual.metadata().ok()?;
-    if !actual.starts_with(root.canonicalize().ok()?)
-        || !metadata.is_file()
-        || metadata.len() < 1024
-    {
-        return None;
-    }
-    Some(WeightsStatus {
-        weights_ready: true,
-        weights_bytes: metadata.len(),
-        weights_path: Some(model),
-        weights_note: "Cached speech model found (alignment models unchecked)".into(),
-    })
-}
-
-fn weight_digest(path: &Path) -> io::Result<String> {
-    use std::io::Read;
-    let mut file = File::open(path)?;
-    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    Ok(hash
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
-}
-
-fn missing_weights(note: &str) -> WeightsStatus {
-    WeightsStatus {
-        weights_ready: false,
-        weights_bytes: 0,
-        weights_path: None,
-        weights_note: note.into(),
-    }
-}
-
-fn check_weight_set(
-    root: &Path,
-    required: &[(&str, Option<&str>)],
-    variant: &str,
-) -> WeightsStatus {
-    let mut status = missing_weights("Missing model files");
-    let mut missing = Vec::new();
-    for &(name, _) in required {
-        let size = model_bytes(&root.join(name), 0);
-        status.weights_bytes += size;
-        if size < 1024 {
-            missing.push(name);
-        }
-    }
-    if status.weights_bytes > 0 {
-        status.weights_path = Some(root.to_owned());
-    }
-    if !missing.is_empty() {
-        status.weights_note = format!("{variant}: missing or undersized: {}", missing.join(", "));
-        return status;
-    }
-    for &(name, digest) in required {
-        if let Some(expected) = digest {
-            if weight_digest(&root.join(name)).ok().as_deref() != Some(expected) {
-                status.weights_note = format!("{variant}: invalid checksum: {name}");
-                return status;
-            }
-        }
-    }
-    status.weights_ready = true;
-    status.weights_note = format!("{variant}: required files present");
-    status
-}
-
-fn upscale_status(root: &Path, variants: &[&str], manifest: &serde_json::Value) -> WeightsStatus {
-    let mut best = missing_weights("No matching weights");
-    for &variant in variants {
-        let Some(files) = manifest[variant].as_object() else {
-            continue;
-        };
-        let required: Vec<_> = files
-            .iter()
-            .map(|(name, digest)| (name.as_str(), digest.as_str()))
-            .collect();
-        let status = check_weight_set(root, &required, variant);
-        if status.weights_ready {
-            return status;
-        }
-        if best.weights_bytes == 0 || status.weights_bytes > best.weights_bytes {
-            best = status;
-        }
-    }
-    best
-}
-
-fn diffueraser_weights(root: &Path) -> Option<u64> {
-    sources::no_links(root).ok()?;
-    if !root.join("model_index.json").is_file() {
-        return None;
-    }
-    let mut pending = vec![root.to_owned()];
-    let mut bytes = 0u64;
-    while let Some(dir) = pending.pop() {
-        for item in fs::read_dir(dir).ok()? {
-            let path = item.ok()?.path();
-            let metadata = fs::symlink_metadata(&path).ok()?;
-            if is_link(&metadata) {
-                return None;
-            }
-            let extension = path
-                .extension()
-                .and_then(OsStr::to_str)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if matches!(extension.as_str(), "py" | "pyc" | "pyd" | "so" | "dll") {
-                return None;
-            }
-            if metadata.is_dir() {
-                pending.push(path);
-            } else if metadata.is_file() && extension == "safetensors" {
-                bytes = bytes.saturating_add(metadata.len());
-            }
-        }
-    }
-    (bytes >= 1024).then_some(bytes)
-}
-
-pub fn local_weights_status(data_dir: &Path, engine_id: &str) -> WeightsStatus {
-    engine_weights_status(data_dir, Path::new("engines"), engine_id)
-}
-
-pub fn engine_weights_status(data_dir: &Path, engines: &Path, engine_id: &str) -> WeightsStatus {
-    let view = if matches!(
-        engine_id,
-        "watermark-propainterx"
-            | "watermark-diffueraser"
-            | "upscale-seedvr2-3b"
-            | "upscale-seedvr2-7b"
-    ) {
-        match sources::paths(data_dir, engines, engine_id) {
-            Ok(view) => Some(view),
-            Err(_) => return missing_weights("Invalid engine paths"),
-        }
-    } else {
-        None
-    };
-    let root = view
-        .as_ref()
-        .map(|v| v.model_dir.clone())
-        .unwrap_or_else(|| data_dir.join("models").join(engine_id));
-    let variants: &[&str] = match engine_id {
-        "upscale-flashvsr-plus" => &["flash-turbo", "flash-base"],
-        "upscale-seedvr2-3b" => &["seed-3b-fp8", "seed-3b-fp16"],
-        "upscale-seedvr2-7b" => &["seed-7b-fp8", "seed-7b-fp16"],
-        _ => &[],
-    };
-    if !variants.is_empty() || engine_id == "upscale-tspan" {
-        let manifest: serde_json::Value =
-            serde_json::from_str(include_str!("../../../engines/sdk/upscale_weights.json"))
-                .expect("embedded weight manifest");
-        if engine_id == "upscale-tspan" {
-            for scale in [2, 4] {
-                let name = format!("tspan_{scale}x.pth");
-                if root.join(&name).is_file() {
-                    let Some(digest) = manifest[engine_id][&name].as_str() else {
-                        return missing_weights("Missing TSPAN SHA-256 checksum");
-                    };
-                    return check_weight_set(
-                        &root,
-                        &[(&name, Some(digest))],
-                        &format!("TSPAN {scale}x"),
-                    );
-                }
-            }
-            return missing_weights("No official TSPAN weights detected");
-        }
-        return upscale_status(&root, variants, &manifest);
-    }
-    match engine_id {
-        "watermark-propainterx" => {
-            let view = view.unwrap();
-            let status = propainter_weights(&root);
-            if status.weights_ready || view.settings.custom_model_dir.is_some() {
-                return status;
-            }
-            let checkout = view.source_dir.unwrap();
-            let local = propainter_weights(&checkout.join("weights"));
-            return if local.weights_ready || status.weights_bytes == 0 {
-                local
-            } else {
-                status
-            };
-        }
-        "watermark-lama" => {
-            if let Some(torch) = std::env::var_os("TORCH_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::home_dir().map(|p| p.join(".cache/torch")))
-            {
-                return check_weight_set(
-                    &torch.join("hub/checkpoints"),
-                    &[("big-lama.pt", None)],
-                    "LaMa",
-                );
-            }
-        }
-        "watermark-diffueraser" => {
-            if let Some(bytes) = diffueraser_weights(&root) {
-                return WeightsStatus {
-                    weights_ready: true,
-                    weights_bytes: bytes,
-                    weights_path: Some(root),
-                    weights_note: "Diffusers model index and weights found (integrity unchecked)"
-                        .into(),
-                };
-            }
-        }
-        "stt-whisperx" | "stt-kotoba-whisper" => {
-            let repo = if engine_id == "stt-whisperx" {
-                "models--Systran--faster-whisper-large-v3"
-            } else {
-                "models--kotoba-tech--kotoba-whisper-v2.0-faster"
-            };
-            if let Some(status) = cached_speech_model(repo) {
-                return status;
-            }
-        }
-        _ => {
-            return missing_weights("Engine-managed weights or external SDK; readiness unverified")
-        }
-    }
-    missing_weights("No complete local model detected")
-}
-
-fn propainter_weights(root: &Path) -> WeightsStatus {
-    let manifest = serde_json::from_str(include_str!("../../../engines/sdk/upscale_weights.json"))
-        .expect("embedded weight manifest");
-    let nested = root.join("weights");
-    upscale_status(
-        if nested.is_dir() { &nested } else { root },
-        &["watermark-propainterx"],
-        &manifest,
-    )
-}
-
 pub struct EngineInstaller {
     data_root: PathBuf,
     engines_root: PathBuf,
@@ -1196,6 +897,16 @@ impl EngineInstaller {
         Ok(lock)
     }
 
+    fn lock_installation(&self, engine_id: &str) -> Result<(File, Option<File>), InstallerError> {
+        let lock = self.lock_engine(engine_id)?;
+        let shared = if engine_id.starts_with("upscale-seedvr2-") {
+            Some(self.lock_engine("seedvr2")?)
+        } else {
+            None
+        };
+        Ok((lock, shared))
+    }
+
     fn load_marker(&self, directory: &Path, engine_id: &str) -> Option<InstallMarker> {
         let marker: InstallMarker =
             serde_json::from_slice(&read_regular_file(&directory.join(MARKER_FILE))?).ok()?;
@@ -1217,27 +928,22 @@ impl EngineInstaller {
             return Ok(target);
         }
         fs::create_dir_all(&bin)?;
-        let staging = bin.join(format!(".uv-download-{}", Uuid::new_v4()));
-        let placed = async {
-            self.uv_provider.download(&staging).await?;
-            if !staging.is_file() {
-                return Err(InstallerError::Download(
-                    "provider produced no uv binary".into(),
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
-            }
-            fs::rename(&staging, &target)?;
-            Ok(())
+        let staging = tempfile::TempPath::try_from_path(
+            bin.join(format!(".uv-download-{}", Uuid::new_v4())),
+        )?;
+        self.uv_provider.download(&staging).await?;
+        if !staging.is_file() {
+            return Err(InstallerError::Download(
+                "provider produced no uv binary".into(),
+            ));
         }
-        .await;
-        if placed.is_err() {
-            let _ = fs::remove_file(&staging);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
         }
-        placed.map(|()| target)
+        fs::rename(&staging, &target)?;
+        Ok(target)
     }
 
     pub fn status(&self, engine_id: &str) -> Result<EngineInstallStatus, InstallerError> {
@@ -1326,7 +1032,23 @@ impl EngineInstaller {
         &self,
         engine_id: &str,
         accepted_license: bool,
-        mut on_progress: impl FnMut(InstallProgress) + Send,
+        on_progress: impl FnMut(InstallProgress) + Send,
+    ) -> Result<EngineInstallStatus, InstallerError> {
+        self.install_cancellable(
+            engine_id,
+            accepted_license,
+            CancellationToken::new(),
+            on_progress,
+        )
+        .await
+    }
+
+    pub async fn install_cancellable(
+        &self,
+        engine_id: &str,
+        accepted_license: bool,
+        cancel: CancellationToken,
+        on_progress: impl FnMut(InstallProgress) + Send,
     ) -> Result<EngineInstallStatus, InstallerError> {
         let entry = self.entry(engine_id)?;
         if !accepted_license {
@@ -1342,19 +1064,20 @@ impl EngineInstaller {
                 "pyproject.toml not found",
             ));
         }
+        if cancel.is_cancelled() {
+            return Err(InstallerError::Cancelled);
+        }
         let version = project_version(&pyproject)?;
-        let _lock = self.lock_engine(&entry.id)?;
-        let _shared = if engine_id.starts_with("upscale-seedvr2-") {
-            Some(self.lock_engine("seedvr2")?)
-        } else {
-            None
-        };
-        let view = self.prepare_source(engine_id).await?;
+        let _locks = self.lock_installation(engine_id)?;
         let envs = self.envs_root();
         if is_link(&fs::symlink_metadata(&envs)?) {
             return Err(InstallerError::PathEscape);
         }
         let directory = envs.join(&entry.id);
+        let mut progress = Reporter::new(cancel, &directory, on_progress);
+        progress.phase(InstallPhase::PreparingUv, "preparing Engine source and uv")?;
+        let view = self.prepare_source(engine_id, &mut progress).await?;
+        progress.check()?;
         if fs::symlink_metadata(&directory).is_ok() {
             self.verify_owned(&directory)?;
             if self.is_installed(&directory, &entry.id) {
@@ -1371,11 +1094,8 @@ impl EngineInstaller {
             self.remove_owned_directory(&directory)?;
         }
 
-        on_progress(InstallProgress {
-            phase: InstallPhase::PreparingUv,
-            message: "locating uv".into(),
-        });
-        let uv = self.ensure_uv().await?;
+        let uv = progress.wait(self.ensure_uv()).await?;
+        progress.check()?;
         fs::create_dir(&directory)?;
         let provisioned = self
             .provision(
@@ -1384,7 +1104,7 @@ impl EngineInstaller {
                 &source,
                 &directory,
                 (&version, view.as_ref()),
-                &mut on_progress,
+                &mut progress,
             )
             .await;
         match provisioned {
@@ -1405,7 +1125,7 @@ impl EngineInstaller {
         source: &Path,
         directory: &Path,
         (version, view): (&str, Option<&PathView>),
-        on_progress: &mut (impl FnMut(InstallProgress) + Send),
+        progress: &mut Reporter<impl FnMut(InstallProgress) + Send>,
     ) -> Result<(), InstallerError> {
         let venv = directory.join(VENV_DIR);
         let python = venv_python(&venv);
@@ -1415,22 +1135,24 @@ impl EngineInstaller {
             ("UV_PROJECT_ENVIRONMENT", venv.as_os_str()),
         ];
 
-        on_progress(InstallProgress {
-            phase: InstallPhase::CreatingEnvironment,
-            message: format!("creating isolated Python {ENGINE_PYTHON} environment"),
-        });
+        progress.phase(
+            InstallPhase::CreatingEnvironment,
+            format!("creating isolated Python {ENGINE_PYTHON} environment"),
+        )?;
         let args: Vec<OsString> = vec![
             "venv".into(),
             "--python".into(),
             ENGINE_PYTHON.into(),
             venv.clone().into_os_string(),
         ];
-        run_uv(uv, "venv", &args, &environment).await?;
+        progress
+            .run_uv_streaming(uv, "venv", &args, &environment)
+            .await?;
 
-        on_progress(InstallProgress {
-            phase: InstallPhase::InstallingPackages,
-            message: "installing Engine dependencies".into(),
-        });
+        progress.phase(
+            InstallPhase::InstallingPackages,
+            "installing Engine dependencies",
+        )?;
         let index = (!entry.pytorch_index.is_empty()).then_some(entry.pytorch_index.as_str());
         let pyproject = source.join("pyproject.toml");
         if let ComputeBackend::Rocm {
@@ -1443,10 +1165,10 @@ impl EngineInstaller {
                 let deps = parse_project_dependencies(&pyproject)?;
                 let (torch_specs, other_specs) = split_rocm_dependencies(&deps, gfx_arch);
                 if !torch_specs.is_empty() {
-                    on_progress(InstallProgress {
-                        phase: InstallPhase::InstallingPackages,
-                        message: format!("installing ROCm PyTorch ({gfx_arch}) from nightly index"),
-                    });
+                    progress.phase(
+                        InstallPhase::InstallingPackages,
+                        format!("installing ROCm PyTorch ({gfx_arch}) from nightly index"),
+                    )?;
                     let mut torch_args: Vec<OsString> = vec![
                         "pip".into(),
                         "install".into(),
@@ -1463,7 +1185,9 @@ impl EngineInstaller {
                     for spec in &torch_specs {
                         torch_args.push(spec.into());
                     }
-                    run_uv(uv, "pip install rocm torch", &torch_args, &environment).await?;
+                    progress
+                        .run_uv_streaming(uv, "pip install rocm torch", &torch_args, &environment)
+                        .await?;
                 }
 
                 let constraints_file = directory.join(".hinomo-rocm-constraints.txt");
@@ -1517,7 +1241,9 @@ impl EngineInstaller {
                                 constraints_file.clone().into_os_string(),
                             ]);
                         }
-                        run_uv(uv, "pip install", &rest_args, &environment).await?;
+                        progress
+                            .run_uv_streaming(uv, "pip install", &rest_args, &environment)
+                            .await?;
                     }
                     let rocm_nodeps: Vec<String> = options
                         .no_deps_packages
@@ -1541,7 +1267,14 @@ impl EngineInstaller {
                         for package in rocm_nodeps {
                             nodeps_args.push(package.into());
                         }
-                        run_uv(uv, "pip install --no-deps", &nodeps_args, &environment).await?;
+                        progress
+                            .run_uv_streaming(
+                                uv,
+                                "pip install --no-deps",
+                                &nodeps_args,
+                                &environment,
+                            )
+                            .await?;
                     }
                     Ok::<(), InstallerError>(())
                 }
@@ -1558,7 +1291,9 @@ impl EngineInstaller {
                     "-r".into(),
                     pyproject.into_os_string(),
                 ];
-                run_uv(uv, "pip install", &args, &environment).await?;
+                progress
+                    .run_uv_streaming(uv, "pip install", &args, &environment)
+                    .await?;
             }
         } else if source.join("uv.lock").is_file() {
             let mut args: Vec<OsString> = vec![
@@ -1573,7 +1308,9 @@ impl EngineInstaller {
             if let Some(index) = index {
                 args.extend(["--index".into(), index.into()]);
             }
-            run_uv(uv, "sync", &args, &environment).await?;
+            progress
+                .run_uv_streaming(uv, "sync", &args, &environment)
+                .await?;
         } else {
             let options = parse_hinomo_install_options(&pyproject)?;
             let mut extra_indexes: Vec<String> = Vec::new();
@@ -1600,13 +1337,15 @@ impl EngineInstaller {
             if !extra_indexes.is_empty() {
                 args.extend(["--index-strategy".into(), "unsafe-best-match".into()]);
             }
-            run_uv(uv, "pip install", &args, &environment).await?;
+            progress
+                .run_uv_streaming(uv, "pip install", &args, &environment)
+                .await?;
 
             if !options.no_deps_packages.is_empty() {
-                on_progress(InstallProgress {
-                    phase: InstallPhase::InstallingPackages,
-                    message: "installing Engine packages (--no-deps)".into(),
-                });
+                progress.phase(
+                    InstallPhase::InstallingPackages,
+                    "installing Engine packages (--no-deps)",
+                )?;
                 let mut nodeps_args: Vec<OsString> = vec![
                     "pip".into(),
                     "install".into(),
@@ -1623,14 +1362,13 @@ impl EngineInstaller {
                 for package in options.no_deps_packages {
                     nodeps_args.push(package.into());
                 }
-                run_uv(uv, "pip install --no-deps", &nodeps_args, &environment).await?;
+                progress
+                    .run_uv_streaming(uv, "pip install --no-deps", &nodeps_args, &environment)
+                    .await?;
             }
         }
 
-        on_progress(InstallProgress {
-            phase: InstallPhase::Finalizing,
-            message: "recording installation".into(),
-        });
+        progress.phase(InstallPhase::Finalizing, "recording installation")?;
         if !python.is_file() {
             return Err(InstallerError::EngineSourceMissing(
                 "environment has no Python interpreter",
@@ -1666,6 +1404,7 @@ impl EngineInstaller {
             accepted_license: true,
         };
         marker.set_source(view);
+        progress.check()?;
         write_json_atomically(&directory.join(MARKER_FILE), &marker)
     }
 
@@ -1739,30 +1478,6 @@ impl EngineInstaller {
     }
 }
 
-async fn run_uv(
-    uv: &Path,
-    step: &'static str,
-    args: &[OsString],
-    environment: &[(&str, &OsStr)],
-) -> Result<(), InstallerError> {
-    let output = crate::background_command(uv)
-        .args(args)
-        .envs(environment.iter().copied())
-        .env_remove("VIRTUAL_ENV")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(InstallerError::UvFailed {
-        step,
-        code: output.status.code(),
-        stderr_tail: tail_text(&output.stderr),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1823,9 +1538,9 @@ else:
     (venv / "payload.bin").write_bytes(bytes(4096))
 "#;
 
-    struct Fixture {
+    pub(super) struct Fixture {
         root: tempfile::TempDir,
-        installer: EngineInstaller,
+        pub(super) installer: EngineInstaller,
     }
 
     impl Fixture {
@@ -1835,7 +1550,7 @@ else:
         fn engines_root(&self) -> PathBuf {
             self.root.path().join("engines")
         }
-        fn fake_dir(&self) -> PathBuf {
+        pub(super) fn fake_dir(&self) -> PathBuf {
             self.root.path().join("fake-uv")
         }
         fn calls(&self) -> Vec<serde_json::Value> {
@@ -1879,7 +1594,7 @@ else:
         }
     }
 
-    fn fixture(with_lock: bool) -> Fixture {
+    pub(super) fn fixture(with_lock: bool) -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let engines = root.path().join("engines").join("watermark-lama");
         fs::create_dir_all(&engines).unwrap();
@@ -1903,7 +1618,7 @@ else:
         Fixture { root, installer }
     }
 
-    fn make_directory_link(link: &Path, target: &Path) {
+    pub(super) fn make_directory_link(link: &Path, target: &Path) {
         #[cfg(windows)]
         {
             let status = hinomo_core::background_command("cmd")
@@ -2454,7 +2169,10 @@ else:
                 .to_string()
                 .contains("overlap"));
             assert!(installer
-                .prepare_source(id)
+                .prepare_source(
+                    id,
+                    &mut Reporter::new(CancellationToken::new(), Path::new("test"), |_| {})
+                )
                 .await
                 .unwrap_err()
                 .to_string()
@@ -2515,7 +2233,10 @@ else:
         assert_eq!(view.source_dir.as_deref(), Some(legacy.as_path()));
         assert_eq!(
             installer
-                .prepare_source(id)
+                .prepare_source(
+                    id,
+                    &mut Reporter::new(CancellationToken::new(), Path::new("test"), |_| {})
+                )
                 .await
                 .unwrap()
                 .unwrap()

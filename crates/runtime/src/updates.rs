@@ -79,7 +79,21 @@ impl UpdatePrivacy {
         Ok(())
     }
 
-    fn token(&self, private: bool, manual: bool) -> CancellationToken {
+    pub fn is_private(&self) -> bool {
+        self.token(false, false).is_cancelled()
+    }
+    pub(crate) fn authorize(
+        &self,
+        cancel: &CancellationToken,
+        f: impl FnOnce() -> Result<(), crate::portable::Error>,
+    ) -> Result<(), crate::portable::Error> {
+        let token = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.is_cancelled() || token.is_cancelled() {
+            return Err(crate::portable::Error::Private);
+        }
+        f()
+    }
+    pub(crate) fn token(&self, private: bool, manual: bool) -> CancellationToken {
         if manual {
             return CancellationToken::new();
         }
@@ -96,6 +110,7 @@ impl UpdatePrivacy {
 }
 
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const APP_REPO: &str = "Cayde-20/hinomo-studio";
 const TTL: u64 = 86400;
 const CACHE: &str = "update-cache.json";
 
@@ -110,6 +125,63 @@ struct Cache {
     repos: BTreeMap<String, Entry>,
     #[serde(default)]
     dismissed: BTreeMap<String, String>,
+    #[serde(default)]
+    app: AppEntry,
+    #[serde(default)]
+    dismissed_app_tag: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct AppEntry {
+    etag: Option<String>,
+    checked_at_unix_secs: u64,
+    latest_tag: String,
+    summary: String,
+    failed: bool,
+}
+
+#[derive(Serialize)]
+pub struct AppUpdate {
+    pub status: &'static str,
+    pub current_version: String,
+    pub latest_version: String,
+    pub latest_tag: String,
+    pub summary: String,
+    pub release_url: String,
+    pub auto_check_updates: bool,
+}
+
+pub(crate) fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
+    let mut number = || {
+        let part = parts.next()?;
+        if (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+    let version = (number()?, number()?, number()?);
+    parts.next().is_none().then_some(version)
+}
+
+pub fn app_release_url(latest_tag: &str) -> Option<String> {
+    parse_semver(latest_tag)?;
+    Some(format!(
+        "https://github.com/{APP_REPO}/releases/tag/{latest_tag}"
+    ))
+}
+
+fn first_line(summary: &str) -> String {
+    summary
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(240)
+        .collect()
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -159,6 +231,8 @@ impl Cache {
                 auto_check_updates: true,
                 repos: BTreeMap::new(),
                 dismissed: BTreeMap::new(),
+                app: AppEntry::default(),
+                dismissed_app_tag: None,
             }),
             Err(e) => Err(e.into()),
         }
@@ -184,6 +258,43 @@ impl Cache {
         before_persist();
         privacy.persist_automatic(cancel, &path, staging)
     }
+    fn app_report(&self, current_version: &str, unavailable: bool) -> AppUpdate {
+        let mut report = AppUpdate {
+            status: "unavailable",
+            current_version: current_version.into(),
+            latest_version: String::new(),
+            latest_tag: String::new(),
+            summary: String::new(),
+            release_url: String::new(),
+            auto_check_updates: self.auto_check_updates,
+        };
+        if unavailable || self.app.failed {
+            return report;
+        }
+        let (Some(current), Some(latest)) = (
+            parse_semver(current_version),
+            parse_semver(&self.app.latest_tag),
+        ) else {
+            return report;
+        };
+        report.latest_tag = self.app.latest_tag.clone();
+        report.latest_version = report
+            .latest_tag
+            .strip_prefix('v')
+            .unwrap_or(&report.latest_tag)
+            .to_owned();
+        report.release_url = app_release_url(&report.latest_tag).unwrap_or_default();
+        report.summary = first_line(&self.app.summary);
+        report.status = if latest <= current {
+            "up_to_date"
+        } else if self.dismissed_app_tag.as_ref() == Some(&report.latest_tag) {
+            "dismissed"
+        } else {
+            "update_available"
+        };
+        report
+    }
+
     fn report(&self, offline: bool) -> Report {
         let mut engines = BTreeMap::new();
         for repo in REPOS {
@@ -258,13 +369,7 @@ impl Cache {
                     entry.latest_label = rev[..10].to_owned();
                     entry.release_url = changes(repo, &rev);
                     entry.latest_rev = rev;
-                    entry.summary = summary
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(240)
-                        .collect();
+                    entry.summary = first_line(&summary);
                     entry.failed = false;
                 }
                 Ok(None) if etag.is_some() => entry.failed = false,
@@ -283,14 +388,26 @@ trait Provider: Sync {
         -> Response;
 }
 struct Github;
-#[async_trait::async_trait]
-impl Provider for Github {
-    async fn latest(
-        &self,
-        repo: &Repo,
+
+fn parse_release(value: &serde_json::Value, etag: Option<String>) -> Response {
+    if value["draft"].as_bool() == Some(true) || value["prerelease"].as_bool() == Some(true) {
+        return Err(());
+    }
+    let tag = value["tag_name"].as_str().ok_or(())?;
+    parse_semver(tag).ok_or(())?;
+    let summary = value["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(tag);
+    Ok(Some((tag.to_owned(), first_line(summary), etag)))
+}
+
+impl Github {
+    async fn fetch(
+        path: &str,
         etag: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Response {
+    ) -> Result<Option<(serde_json::Value, Option<String>)>, ()> {
         use reqwest::header::{ETAG, IF_NONE_MATCH};
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
@@ -298,10 +415,7 @@ impl Provider for Github {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| ())?;
-        let mut request = client.get(format!(
-            "https://api.github.com/repos/{}/commits/{}",
-            repo.name, repo.branch
-        ));
+        let mut request = client.get(format!("https://api.github.com/repos/{path}"));
         if let Some(value) = etag {
             request = request.header(IF_NONE_MATCH, value)
         }
@@ -327,12 +441,153 @@ impl Provider for Github {
             body.extend_from_slice(&chunk);
         }
         let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| ())?;
+        Ok(Some((value, tag)))
+    }
+
+    async fn latest_release(&self, etag: Option<&str>, cancel: &CancellationToken) -> Response {
+        match Self::fetch(&format!("{APP_REPO}/releases/latest"), etag, cancel).await? {
+            Some((value, tag)) => parse_release(&value, tag),
+            None => Ok(None),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for Github {
+    async fn latest(
+        &self,
+        repo: &Repo,
+        etag: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Response {
+        let path = format!("{}/commits/{}", repo.name, repo.branch);
+        let Some((value, tag)) = Self::fetch(&path, etag, cancel).await? else {
+            return Ok(None);
+        };
         Ok(Some((
             value["sha"].as_str().ok_or(())?.into(),
             value["commit"]["message"].as_str().ok_or(())?.into(),
             tag,
         )))
     }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub async fn check_app(
+    data: &Path,
+    current_version: &str,
+    privacy: &UpdatePrivacy,
+    private_mode: bool,
+    force_manual: bool,
+) -> Result<AppUpdate, InstallerError> {
+    check_app_with(
+        data,
+        current_version,
+        privacy,
+        private_mode,
+        force_manual,
+        offline(),
+        async |etag, cancel| Github.latest_release(etag.as_deref(), &cancel).await,
+    )
+    .await
+}
+
+async fn check_app_with(
+    data: &Path,
+    current_version: &str,
+    privacy: &UpdatePrivacy,
+    private_mode: bool,
+    force_manual: bool,
+    offline: bool,
+    fetch: impl AsyncFnOnce(Option<String>, CancellationToken) -> Response,
+) -> Result<AppUpdate, InstallerError> {
+    let persist = privacy.token(private_mode, false);
+    let cancel = if force_manual {
+        CancellationToken::new()
+    } else {
+        persist.clone()
+    };
+    let _guard = LOCK.lock().await;
+    let mut cache = Cache::load(data)?;
+    if offline || cancel.is_cancelled() {
+        return Ok(cache.app_report(current_version, true));
+    }
+    let now = now_secs();
+    let entry = &mut cache.app;
+    if !force_manual
+        && (!cache.auto_check_updates
+            || (entry.checked_at_unix_secs > 0
+                && now
+                    .checked_sub(entry.checked_at_unix_secs)
+                    .is_some_and(|age| age < TTL)))
+    {
+        return Ok(cache.app_report(current_version, false));
+    }
+    let etag = entry
+        .etag
+        .clone()
+        .filter(|_| parse_semver(&entry.latest_tag).is_some());
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(cache.app_report(current_version, true)),
+        response = fetch(etag.clone(), cancel.clone()) => response,
+    };
+    match result {
+        Ok(Some((tag, summary, etag))) => {
+            entry.latest_tag = tag;
+            entry.summary = summary;
+            entry.etag = etag;
+            entry.failed = false;
+        }
+        Ok(None) if etag.is_some() => entry.failed = false,
+        _ => entry.failed = true,
+    }
+    entry.checked_at_unix_secs = now;
+    if !persist.is_cancelled() {
+        cache.save_automatic(
+            data,
+            privacy,
+            &persist,
+            #[cfg(test)]
+            || {},
+        )?;
+    }
+    Ok(cache.app_report(current_version, cancel.is_cancelled()))
+}
+
+pub async fn dismiss_app(
+    data: &Path,
+    current_version: &str,
+    latest_tag: &str,
+    privacy: &UpdatePrivacy,
+) -> Result<AppUpdate, InstallerError> {
+    let cancel = privacy.token(false, false);
+    let _guard = LOCK.lock().await;
+    let mut cache = Cache::load(data)?;
+    let report = cache.app_report(current_version, false);
+    if report.status != "update_available" || report.latest_tag != latest_tag {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid or stale release tag").into(),
+        );
+    }
+    if cancel.is_cancelled() {
+        return Ok(cache.app_report(current_version, true));
+    }
+    cache.dismissed_app_tag = Some(report.latest_tag);
+    cache.save_automatic(
+        data,
+        privacy,
+        &cancel,
+        #[cfg(test)]
+        || {},
+    )?;
+    Ok(cache.app_report(current_version, offline() || cancel.is_cancelled()))
 }
 
 pub async fn check(
@@ -344,10 +599,7 @@ pub async fn check(
     let cancel = privacy.token(private, manual);
     let _guard = LOCK.lock().await;
     let mut cache = Cache::load(data)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = now_secs();
     if cache
         .refresh(&Github, now, &cancel, manual, offline())
         .await
@@ -426,6 +678,250 @@ mod tests {
             Ok(Some((rev, "message\nbody".into(), Some("test".into()))))
         }
     }
+    #[test]
+    fn app_semver_order_and_safe_release_urls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cache = Cache::load(tmp.path()).unwrap();
+        cache.app.latest_tag = "v1.10.0".into();
+        for (current, status) in [
+            ("1.2.2", "update_available"),
+            ("v1.10.0", "up_to_date"),
+            ("1.10.1", "up_to_date"),
+            ("1.2.2-alpha", "unavailable"),
+        ] {
+            assert_eq!(cache.app_report(current, false).status, status);
+        }
+        for tag in ["v1.2.3", "1.10.0", "0.0.0"] {
+            assert_eq!(
+                app_release_url(tag).unwrap(),
+                format!("https://github.com/Cayde-20/hinomo-studio/releases/tag/{tag}")
+            );
+        }
+        for tag in [
+            "",
+            "v01.02.003",
+            "01.2.3",
+            "1.02.3",
+            "1.2.003",
+            "vv1.2.3",
+            "v1.2",
+            "v1.2.3.4",
+            "v1.2.3-alpha",
+            "1.2.3-rc.1",
+            "v1.2.3+build",
+            "https://example.org/v1.2.3",
+            "../v1.2.3",
+            "v1.2.3/..",
+            "v1.2.3?x",
+            "v1.2.3#x",
+            "--help",
+            "v+1.2.3",
+            " 1.2.3",
+            "v1.2.3
+",
+            "1..3",
+            "１.2.3",
+            "18446744073709551616.0.0",
+        ] {
+            assert!(app_release_url(tag).is_none(), "{tag}");
+            assert!(parse_release(&serde_json::json!({"tag_name": tag}), None).is_err());
+        }
+    }
+
+    #[test]
+    fn app_release_filters_and_summary() {
+        let mut value = serde_json::json!({"tag_name":"1.2.3","html_url":"https://example.org/"});
+        let (tag, summary, _) = parse_release(&value, None).unwrap().unwrap();
+        assert_eq!(tag, "1.2.3");
+        assert_eq!(summary, "1.2.3");
+        value["tag_name"] = "1.10.0".into();
+        let mut cache = Cache::load(tempfile::tempdir().unwrap().path()).unwrap();
+        cache.app.latest_tag = parse_release(&value, None).unwrap().unwrap().0;
+        let report = cache.app_report("1.2.2", false);
+        assert_eq!(report.status, "update_available");
+        assert_eq!(report.latest_tag, "1.10.0");
+        assert_eq!(report.latest_version, "1.10.0");
+        assert_eq!(
+            report.release_url,
+            "https://github.com/Cayde-20/hinomo-studio/releases/tag/1.10.0"
+        );
+        value["name"] = format!(
+            "{}
+body",
+            "한".repeat(241)
+        )
+        .into();
+        assert_eq!(
+            parse_release(&value, None).unwrap().unwrap().1,
+            "한".repeat(240)
+        );
+        for field in ["draft", "prerelease"] {
+            value[field] = true.into();
+            assert!(parse_release(&value, None).is_err());
+            value[field] = false.into();
+        }
+    }
+
+    #[tokio::test]
+    async fn app_ttl_etag_offline_and_dismissal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let privacy = UpdatePrivacy::default();
+        let check = |manual, offline, response: Response, expected_etag: Option<&'static str>| {
+            check_app_with(
+                data,
+                "1.2.2",
+                &privacy,
+                false,
+                manual,
+                offline,
+                async move |etag: Option<String>, _| {
+                    assert_eq!(etag.as_deref(), expected_etag);
+                    response
+                },
+            )
+        };
+        let fresh = check(
+            false,
+            false,
+            Ok(Some((
+                "v1.2.3".into(),
+                "release".into(),
+                Some("test".into()),
+            ))),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fresh.status, "update_available");
+        assert_eq!(fresh.latest_version, "1.2.3");
+        assert_eq!(
+            check(false, false, Err(()), None).await.unwrap().status,
+            "update_available"
+        );
+        assert_eq!(
+            check(true, true, Err(()), None).await.unwrap().status,
+            "unavailable"
+        );
+        let mut cache = Cache::load(data).unwrap();
+        cache.app.checked_at_unix_secs = now_secs() - TTL;
+        cache.save(data).unwrap();
+        let reused = check(false, false, Ok(None), Some("test")).await.unwrap();
+        assert_eq!(reused.summary, "release");
+        assert!(dismiss_app(data, "1.2.2", "v1.2.4", &privacy)
+            .await
+            .is_err());
+        dismiss_app(data, "1.2.2", "v1.2.3", &privacy)
+            .await
+            .unwrap();
+        assert_eq!(
+            check(false, false, Err(()), None).await.unwrap().status,
+            "dismissed"
+        );
+        set_auto(data, false).await.unwrap();
+        let disabled = check(false, false, Err(()), None).await.unwrap();
+        assert!(!disabled.auto_check_updates);
+        assert_eq!(disabled.status, "dismissed");
+        let next = check(
+            true,
+            false,
+            Ok(Some(("v1.2.4".into(), String::new(), None))),
+            Some("test"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.status, "update_available");
+    }
+
+    #[tokio::test]
+    async fn app_private_checks_never_persist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let file = state_file(data, CACHE).unwrap();
+        let privacy = UpdatePrivacy::default();
+        for (private, manual) in [(true, false), (false, false), (true, true), (false, true)] {
+            let report = check_app_with(
+                data,
+                "1.2.2",
+                &privacy,
+                private,
+                manual,
+                false,
+                async |_, _| {
+                    assert!(!private || manual);
+                    privacy.set_private(true);
+                    privacy.set_private(false);
+                    Ok(Some(("v1.2.3".into(), String::new(), None)))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                report.status,
+                if manual {
+                    "update_available"
+                } else {
+                    "unavailable"
+                }
+            );
+            assert!(!file.exists());
+        }
+        set_auto(data, false).await.unwrap();
+        let original = fs::read(&file).unwrap();
+        privacy.set_private(true);
+        let report = check_app_with(data, "1.2.2", &privacy, false, true, false, async |_, _| {
+            Ok(Some(("v1.2.3".into(), String::new(), None)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.status, "update_available");
+        assert_eq!(fs::read(file).unwrap(), original);
+    }
+
+    #[test]
+    fn app_cache_reads_legacy_engine_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let file = Cache::destination(data).unwrap();
+        fs::write(file, r#"{"auto_check_updates":false,"repos":{"repo":{"latest_rev":"old"}},"dismissed":{"engine":"old"}}"#).unwrap();
+        let cache = Cache::load(data).unwrap();
+        assert!(!cache.auto_check_updates);
+        assert_eq!(cache.repos["repo"].latest_rev, "old");
+        assert_eq!(cache.dismissed["engine"], "old");
+        assert!(cache.dismissed_app_tag.is_none());
+        assert_eq!(cache.app_report("1.2.2", false).status, "unavailable");
+    }
+
+    #[tokio::test]
+    async fn app_pending_dismiss_cannot_persist_across_private_transition() {
+        for reopen in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path();
+            let privacy = UpdatePrivacy::default();
+            let guard = LOCK.lock().await;
+            let mut cache = Cache::load(data).unwrap();
+            cache.app.latest_tag = "v1.2.3".into();
+            cache.save(data).unwrap();
+            let path = state_file(data, CACHE).unwrap();
+            let original = fs::read(&path).unwrap();
+            let pending = dismiss_app(data, "1.2.2", "v1.2.3", &privacy);
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("dismiss completed while the lock was held"),
+                _ = std::future::ready(()) => {}
+            }
+            privacy.set_private(true);
+            if reopen {
+                privacy.set_private(false);
+            }
+            drop(guard);
+            assert_eq!(pending.await.unwrap().status, "unavailable");
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert!(Cache::load(data).unwrap().dismissed_app_tag.is_none());
+        }
+    }
+
     #[test]
     fn private_transition_after_sync_prevents_cache_persist() {
         for reopen in [false, true] {

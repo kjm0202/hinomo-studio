@@ -1,4 +1,34 @@
-import type { EngineCatalogItem, EnginePaths, EnginePathView } from "./types.ts";
+import type { EngineCatalogItem, EnginePaths, EnginePathView, Stage } from "./types.ts";
+
+export type CategoryKey = "all" | Stage | "translation_profiles" | "term_dictionaries";
+export type SettingsTarget = Pick<EngineCatalogItem, "id" | "stage"> | "translation_profiles";
+export type SettingsDestination = { category: CategoryKey; engineId?: string };
+
+export function settingsDestination(previous: CategoryKey, target?: SettingsTarget): SettingsDestination {
+  if (!target) return { category: previous };
+  if (target === "translation_profiles") return { category: target };
+  return { category: target.stage, engineId: target.id };
+}
+
+export function installCandidates<T extends Pick<EngineCatalogItem, "installed" | "stage">>(
+  active: T[], action: "job" | "preview", loaded: boolean, desktop: boolean
+): T[] {
+  if (!loaded || !desktop) return [];
+  return active.filter(engine => !engine.installed &&
+    (action === "job" || engine.stage !== "speech_recognition"));
+}
+
+export function isTrialStage(stage:
+  | { stage: "watermark_removal"; dry_run_inpaint: boolean }
+  | { stage: "mosaic_restoration"; dry_run_restore: boolean }
+  | { stage: "upscaling"; dry_run_upscale: boolean }
+) {
+  switch (stage.stage) {
+    case "watermark_removal": return stage.dry_run_inpaint;
+    case "mosaic_restoration": return stage.dry_run_restore;
+    case "upscaling": return stage.dry_run_upscale;
+  }
+}
 
 export function installationCounts(engines: Pick<EngineCatalogItem, "byob" | "installed">[]) {
   const standard = engines.filter(engine => !engine.byob);

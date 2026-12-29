@@ -108,7 +108,7 @@ jobs:
         working-directory: apps/desktop
         run: npx astryx doctor --built dist
       - name: Watermark SDK tests
-        run: python -m unittest discover -s engines/sdk -p "test_watermark_detect.py" -v
+        run: python -m unittest discover -s engines/sdk -p "test_*.py" -v
       - name: Mock engine IPC smoke test
         run: python tests/fixtures/mock_engine.py
       - name: Runtime license notices

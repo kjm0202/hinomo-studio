@@ -742,6 +742,10 @@ impl PrivateWorkspace {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    pub(crate) fn preserve_unconfirmed(&mut self) {
+        drop(self.lock.take());
+    }
+
     pub(crate) fn retain_recoverable(&mut self) -> io::Result<()> {
         let session = RecoverySession {
             manager: self.manager.clone(),

@@ -8,10 +8,11 @@ import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every n
 import hinomo_device  # noqa: E402
 
 import collections  # noqa: E402
+import cli_progress  # noqa: E402
 import importlib.util  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
-import re  # noqa: E402
+import os  # noqa: E402
 import subprocess  # noqa: E402
 import shutil  # noqa: E402
 import threading  # noqa: E402
@@ -426,25 +427,6 @@ def _kill_process_tree(proc):
         proc.wait(timeout=2.0)
 
 
-def _cli_progress(line, frames, previous):
-    percent = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", line)
-    fraction = re.search(r"(\d{1,12})\s*/\s*(\d{1,12})", line)
-    frame = re.search(r"\bframes?\s*[=:]?\s*(\d{1,12})", line, re.I)
-    stage = re.search(r"\b(loading|detecting|restoring|processing|encoding|pass)\b", line, re.I)
-    if percent:
-        value = int(float(percent[1]) * 0.9)
-    elif fraction and int(fraction[2]):
-        value = 90 * int(fraction[1]) // int(fraction[2])
-    elif frame and frames:
-        value = 90 * int(frame[1]) // frames
-    elif stage:
-        value = previous[0]
-    else:
-        return previous
-    label = stage[1].lower() if stage else previous[1]
-    return max(previous[0], min(90, value)), label
-
-
 def run_kukkiri_ltx_cli(session, request, modules):
     av, _, _ = modules
     if importlib.util.find_spec("kukkiri") is None:
@@ -531,20 +513,15 @@ def run_kukkiri_ltx_cli(session, request, modules):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            bufsize=0,
+            env={**os.environ, "PYTHONUNBUFFERED": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "0"},
         )
 
         def _drain():
             assert proc.stdout is not None
-            previous = (0, "restoring")
-            for line in proc.stdout:
-                tail.append(line.strip())
-                current = _cli_progress(line, frames, previous)
-                if current != previous and not session.cancelled.is_set():
-                    session.progress(current[0], 100, f"kukkiri {current[1]}")
-                    previous = current
+            cli_progress.drain_cli_progress(
+                proc.stdout, session, frames, tail, private_mode=request["private"],
+            )
 
         reader = threading.Thread(target=_drain, daemon=True)
         reader.start()
