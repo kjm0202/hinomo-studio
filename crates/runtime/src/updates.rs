@@ -112,7 +112,7 @@ impl UpdatePrivacy {
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const APP_REPO: &str = "Cayde-20/hinomo-studio";
 const TTL: u64 = 86400;
-const CACHE: &str = "update-cache.json";
+const CACHE: &str = "update-cache-amd.json";
 
 fn enabled() -> bool {
     true

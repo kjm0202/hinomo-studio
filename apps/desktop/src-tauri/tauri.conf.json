@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Hinomo Studio",
-  "version": "1.3.0",
-  "identifier": "io.hinomo.studio",
+  "productName": "Hinomo Studio AMD",
+  "version": "1.3.0-amd.1",
+  "identifier": "io.hinomo.studio.amd",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Hinomo Studio",
+        "title": "Hinomo Studio AMD",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,

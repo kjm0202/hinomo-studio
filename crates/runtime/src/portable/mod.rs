@@ -361,6 +361,16 @@ fn health_id() -> Result<Option<String>> {
     Ok(Some(id))
 }
 
+/// Refuse to open an interrupted official installation. Never replay its journal.
+pub fn check_manual_install() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let marker = exe.parent().ok_or(Recovery)?.join(transaction::MARKER);
+    if inspect(&marker).map_err(|_| Recovery)?.is_some() {
+        return Err(Recovery);
+    }
+    Ok(())
+}
+
 pub fn startup() -> Result<Option<fs::File>> {
     let exe = std::env::current_exe()?;
     let parent = exe.parent().ok_or(Recovery)?;

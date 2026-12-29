@@ -46,10 +46,10 @@ test("Private manual results stay session-only after returning to normal mode", 
 });
 
 test("Current version survives an interrupted initial update check", async () => {
-  assert.equal(currentAppVersionLabel(null), "v1.3.0");
+  assert.equal(currentAppVersionLabel(null), "v1.3.0-amd.1");
   const preview = await checkAppUpdate(false, false);
-  assert.equal(currentAppVersionLabel({ ...preview, current_version: "" }), "v1.3.0");
-  assert.equal(currentAppVersionLabel(preview), "v1.3.0");
+  assert.equal(currentAppVersionLabel({ ...preview, current_version: "" }), "v1.3.0-amd.1");
+  assert.equal(currentAppVersionLabel(preview), "v1.3.0-amd.1");
 });
 
 test("Portable replacement never offers manual installation after a security failure", () => {

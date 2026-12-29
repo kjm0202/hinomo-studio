@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0--amd.1-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -51,18 +51,18 @@ These screenshots show the actual frontend with simulated desktop responses. The
 
 ## Quick Start (Portable ZIP)
 
-Windows Radeon support is experimental in `exp/amd`. The official v1.3.0 ZIP predates these changes. Use a build of this branch for ROCm and AMF. The hardware checks here cover an RX 6800 XT (gfx1030). Other Radeon architectures still need device testing.
+**Unofficial Windows AMD preview** · [AMD releases](https://github.com/kjm0202/hinomo-studio/releases). Tested on an RX 6800 XT (gfx1030). Other Radeon architectures still need hardware testing.
 
 Use Windows 11 x64 with Microsoft Edge WebView2 Runtime, a GPU compatible with NVIDIA CUDA or AMD ROCm, and a compatible graphics driver. Video export requires both the GPU and FFmpeg to support the matching encoder (NVIDIA NVENC or AMD AMF).
 
 If `ffmpeg` and `ffprobe` are not on PATH yet, click **Install FFmpeg** in the top banner or Engine Settings after launching the app to download and verify them automatically. Automatic installation saves both tools to `<data_dir>/tools/ffmpeg/bin` in the app data folder. For manual setup, put both `ffmpeg.exe` and `ffprobe.exe` there or add their folder to `PATH`.
 
-**Upgrading from v1.2.3 or earlier?** Close Hinomo and install v1.3.0 manually once. Extract it into a new folder and keep your existing data. Starting with v1.3.0, the portable app can install later signed releases from the update banner.
+**Manual installation only.** Close Hinomo and extract the entire AMD ZIP into its own new folder. Keep official builds in a separate folder. By default both builds use the same local library and models.
 
 1. Download the ZIP and its `.sha256` file into the same folder. Run the following in PowerShell and continue only if it prints `True`.
 
 ```powershell
-$zip = 'HinomoStudio-v1.3.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.3.0-amd.1-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -274,14 +274,14 @@ The table lists nominal VRAM capacity. When Windows and HIP both report free mem
   Leave the model path empty for the default location. For SD 1.5, try 20 `Inference steps` on a short clip first. The adapter starts each frame with the same noise to reduce flicker. When the safety checker flags a result, it keeps the original pixels in the affected regions and warns once per job.
   The [official DiffuEraser](https://github.com/lixiaowen-xw/DiffuEraser) checkpoint folder containing only `brushnet` and `unet_main` lacks `model_index.json`. Video inpainting with those weights requires the upstream pipeline and additional models.
 - **NVIDIA RTX Video SDK (BYOB, advanced option)** — Register your SDK only if you want to re-encode files with it. Real-time upscaling in players such as MPC-BE requires no SDK setup here.
-- **Hinomo Studio updates** — In Engine Settings, check for releases manually or enable automatic checks. When no jobs, previews, installs or power actions are active, select **Update now** to verify the Ed25519 signature and the SHA-256 hashes of the ZIP and its files. The helper backs up managed files, replaces them and checks that the new app starts. If startup fails, it rolls back after confirming the new process has exited. Private mode disables automatic checks and in-app replacement. Manual check results stay in memory. Do not install a release that fails verification.
+- **AMD app updates** — Open AMD releases in Engine Settings to download a new build manually. This build does not use the official OTA service.
 - **Upstream update alerts** — Engine Settings checks for new commits in kukkiri, SeedVR2, ProPainterX and FlashVSR+. Open the changelog link or keep the current verified version. Private mode blocks automatic checks and allows manual checks only.
 
 ### Reliability in v1.3.0
 
 - The desktop runtime, scheduler and Workbench are split into smaller modules for job management, resource checks and editing controls.
 - The scheduler checks process-tree termination before reusing the GPU or deleting temporary files. It checks each distinct work and output volume for at least 16 MiB for subtitles or 256 MiB for video.
-- If an update stops midway, the installation marker travels with the folder. Keep the marker and backups intact. If the app cannot verify a safe recovery, it blocks jobs and displays recovery instructions.
+- Keep any pending update files in the original installation and use a fresh folder for this AMD release.
 
 ### Hardware tiers and recommendations
 
@@ -323,13 +323,13 @@ cargo test --workspace --locked
 cargo build -p hinomo-desktop --release --locked --features custom-protocol
 ```
 
-Run the [packaging script](scripts/package-portable-zip.ps1) from the repository root. It uses the workspace version and writes to `dist/release/` by default. Use `-OutputDir` to change the destination. `-SkipFrontendBuild` reuses `apps/desktop/dist/` and still runs Astryx doctor. Only unsigned builds accept `-Version`.
+Run the [packaging script](scripts/package-portable-zip.ps1) from the repository root. The frontend, Tauri and desktop crate versions must match the AMD version in the ZIP name.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-The script remaps build paths, scans for local paths and account names, checks the executable and every file in the [managed list](scripts/portable-files.txt), extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
+The script verifies the portable archive and writes its SHA-256 checksum. AMD distributions omit signed update manifests.
 
 ## Verification Scope & Platform Support
 

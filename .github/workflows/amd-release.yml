@@ -1,0 +1,94 @@
+name: Publish Windows AMD preview
+
+on:
+  push:
+    branches: [release/amd]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amd-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'kjm0202/hinomo-studio'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      CARGO_TERM_COLOR: never
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: version
+        name: Read AMD desktop version
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw apps/desktop/package.json | ConvertFrom-Json).version
+          if ($version -cnotmatch '^\d+\.\d+\.\d+-amd\.[1-9]\d*$') { throw 'Expected X.Y.Z-amd.N' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - run: rustup default stable
+      - run: npm ci
+        working-directory: apps/desktop
+      - run: npm test
+        working-directory: apps/desktop
+      - name: Build desktop with embedded UI and verify portable ZIP
+        shell: pwsh
+        run: ./scripts/package-portable-zip.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amd-portable
+          if-no-files-found: error
+          path: |
+            dist/release/HinomoStudio-v${{ steps.version.outputs.version }}-windows-x64-portable.zip
+            dist/release/HinomoStudio-v${{ steps.version.outputs.version }}-windows-x64-portable.zip.sha256
+
+  publish:
+    needs: build
+    if: github.repository == 'kjm0202/hinomo-studio' && github.ref == 'refs/heads/release/amd'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: amd-portable
+      - name: Publish AMD prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-amd\.[1-9][0-9]*$ ]]
+          tag="v$VERSION"
+          zip="HinomoStudio-$tag-windows-x64-portable.zip"
+          sha256sum --check "$zip.sha256"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
+            echo "Tag already exists. Bump the AMD version before publishing."
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          **Unofficial AMD preview for Windows x64** · ROCm inference and AMD AMF video encoding.
+          Tested locally on a Radeon RX 6800 XT. Other architectures still need hardware validation.
+
+          Verify the ZIP against the SHA-256 file and extract the entire archive into a new folder. Keep it separate from any official installation. Application updates are manual through this fork. This build does not check or install official OTA releases. Engine update checks remain available. Existing user data and models are shared by default.
+
+          **Windows x64 비공식 AMD 실험판** · ROCm 추론과 AMD AMF 인코딩을 지원합니다.
+          SHA-256을 확인한 뒤 ZIP 전체를 공식판과 분리된 새 폴더에 압축 해제하세요. 앱은 이 포크에서 수동으로 업데이트합니다. 공식 OTA 조회와 설치는 차단했으며 엔진 업데이트 확인은 유지합니다. 기존 데이터와 모델은 기본적으로 공유합니다.
+          NOTES
+          gh release create "$tag" "$zip" "$zip.sha256" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Hinomo Studio AMD $tag (Windows x64)" --notes-file notes.md

@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0--amd.1-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -51,18 +51,18 @@
 
 ## 무설치 ZIP 실행
 
-Windows Radeon 지원은 `exp/amd` 브랜치의 실험 기능입니다. 공식 v1.3.0 ZIP은 이 기능을 추가하기 전에 배포됐습니다. ROCm과 AMF를 사용하려면 이 브랜치의 빌드가 필요합니다. 실기기 검증에는 RX 6800 XT(gfx1030)를 사용했습니다. 다른 Radeon 아키텍처는 추가 검증이 필요합니다.
+**Windows AMD 비공식 실험판** · [AMD 릴리즈](https://github.com/kjm0202/hinomo-studio/releases)에서 다운로드하세요. RX 6800 XT(gfx1030)에서 실기 검증했으며 다른 Radeon 세대는 추가 검증이 필요합니다.
 
 Windows 11 x64, Microsoft Edge WebView2 Runtime, NVIDIA CUDA 또는 AMD ROCm을 지원하는 GPU와 호환 그래픽 드라이버가 필요합니다. 영상을 출력하려면 GPU와 FFmpeg 모두 해당 인코더(NVIDIA NVENC 또는 AMD AMF)를 지원해야 합니다.
 
 PATH에 `ffmpeg`와 `ffprobe`가 없어도 앱 실행 후 상단 안내 배너나 엔진 설정에서 **FFmpeg 자동 설치** 버튼으로 내려받아 체크섬을 검증한 뒤 바로 사용할 수 있습니다. 자동 설치 시 두 파일은 앱 데이터 폴더의 `<data_dir>/tools/ffmpeg/bin`에 저장됩니다. 수동으로 준비할 때는 `ffmpeg.exe`와 `ffprobe.exe`를 모두 해당 위치에 넣거나 두 파일이 있는 폴더를 `PATH`에 추가해 주세요.
 
-**v1.2.3 이하에서 업그레이드하는 경우** 앱을 종료하고 처음 한 번은 v1.3.0을 수동으로 설치하세요. 새 폴더에 압축을 풀고 기존 데이터는 보존하세요. v1.3.0부터는 이후 서명된 버전을 업데이트 배너에서 설치할 수 있습니다.
+**수동 설치 전용입니다.** 앱을 닫고 AMD ZIP 전체를 별도의 새 폴더에 압축 해제하세요. 공식판 설치 폴더와 분리하세요. 기본 설정에서는 두 버전이 기존 작업 데이터와 모델을 공유합니다.
 
 1. ZIP과 `.sha256` 파일을 같은 폴더에 내려받아 주세요. 해당 폴더에서 다음 명령을 실행하고 결과가 `True`인지 확인해 주세요.
 
 ```powershell
-$zip = 'HinomoStudio-v1.3.0-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.3.0-amd.1-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -274,14 +274,14 @@ Hinomo는 `hipInfo`에서 외장 Radeon을 우선 선택합니다. 시스템에�
   기본 위치에 설치했다면 모델 경로를 비워 두세요. SD 1.5는 `Inference steps`를 20으로 설정해 짧은 구간부터 확인해 보세요. 프레임마다 같은 초기 노이즈를 사용해 깜빡임을 줄입니다. 안전성 검사기가 출력을 차단하면 해당 영역은 원본으로 유지하고 작업당 한 번 경고합니다.
   [공식 DiffuEraser](https://github.com/lixiaowen-xw/DiffuEraser)의 `brushnet`과 `unet_main`만 있는 폴더에는 `model_index.json`이 없습니다. 이 가중치로 영상 전체를 복원하려면 공식 파이프라인과 추가 모델이 필요합니다.
 - **NVIDIA RTX Video SDK (BYOB, 고급 옵션)** — MPC-BE 등에서 실시간 업스케일링으로 재생할 때는 필요 없습니다. 파일을 재인코딩할 때만 선택적으로 등록해 주세요.
-- **Hinomo Studio 업데이트** — 엔진 설정에서 직접 새 버전을 확인하거나 자동 확인을 켜세요. 작업·미리보기·설치가 끝나고 전원 예약이 없을 때 **지금 업데이트**를 누르면 앱이 Ed25519 서명과 ZIP·개별 파일의 SHA-256을 검증합니다. 도우미가 관리 파일을 백업하고 교체한 뒤 새 앱의 정상 기동을 확인합니다. 기동에 실패하면 새 프로세스의 종료를 확인한 뒤 자동으로 이전 버전을 복원합니다. 프라이빗 모드에서는 자동 조회와 앱 내 교체를 차단하고 수동 조회 결과를 메모리에만 보관합니다. 검증에 실패한 버전은 설치하지 마세요.
+- **AMD 앱 업데이트** — 엔진 설정에서 AMD 릴리즈를 열고 새 버전을 직접 내려받으세요. 공식 OTA 서비스는 사용하지 않습니다.
 - **업스트림 업데이트 알림** — 엔진 설정에서 kukkiri, SeedVR2, ProPainterX, FlashVSR+의 새 커밋을 확인하고 변경 내역 링크를 열거나 현재 검증 버전을 유지할 수 있습니다. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회만 허용합니다.
 
 ### v1.3.0 안정성 개선
 
 - 데스크톱 런타임, 스케줄러, 작업대를 작업 관리·자원 검사·편집 기능별 모듈로 분리했습니다.
 - 하위 프로세스까지 종료됐는지 확인한 뒤 GPU를 다시 사용하고 임시 파일을 정리합니다. 작업·출력 폴더가 있는 각 볼륨에서 자막은 16 MiB, 영상은 256 MiB 이상의 여유 공간을 확인합니다.
-- 업데이트가 중단되면 설치 폴더를 옮겨도 미완료 마커가 함께 이동합니다. 마커와 백업을 보존하세요. 안전한 복구를 확인할 수 없으면 작업을 차단하고 복구 절차를 안내합니다.
+- 기존 공식 설치 폴더의 업데이트 복구 파일을 보존하고, AMD 버전은 새 폴더에서 실행하세요.
 
 ### 하드웨어 등급과 추천 설정
 
@@ -323,13 +323,13 @@ cargo test --workspace --locked
 cargo build -p hinomo-desktop --release --locked --features custom-protocol
 ```
 
-저장소 루트에서 [패키징 스크립트](scripts/package-portable-zip.ps1)를 실행하세요. 기본값은 워크스페이스 버전과 `dist/release/`입니다. `-OutputDir`로 출력 폴더를 바꿀 수 있습니다. `-SkipFrontendBuild`는 기존 `apps/desktop/dist/`를 재사용하고 Astryx doctor 검사를 실행합니다. `-Version`은 서명하지 않는 빌드에만 사용할 수 있습니다.
+저장소 루트에서 [패키징 스크립트](scripts/package-portable-zip.ps1)를 실행하세요. 프런트엔드, Tauri, 데스크톱 크레이트의 AMD 버전은 ZIP 이름과 일치해야 합니다.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. ZIP에 실행 파일과 [관리 목록](scripts/portable-files.txt)의 파일이 정확히 들어 있는지 확인하고 SHA-256을 검증합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
+스크립트가 포터블 ZIP을 검증하고 SHA-256 체크섬을 생성합니다. AMD 배포판은 서명된 OTA 매니페스트를 발행하지 않습니다.
 
 ## 검증 범위 및 플랫폼 지원
 

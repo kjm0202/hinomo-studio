@@ -94,13 +94,16 @@ Push-Location -LiteralPath $root
 try {
     $theme = Join-Path $desktop 'astryx-themes.ts'
     if ([IO.File]::ReadAllBytes($theme) -contains 13) { throw 'astryx-themes.ts must use LF' }
-    if ($Version -and $SigningKeyPath) { throw 'Signed packages use the workspace version' }
-    if (!$Version) {
-        $manifest = [IO.File]::ReadAllText((Join-Path $root 'Cargo.toml'))
-        $section = [regex]::Match($manifest, '(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\z)')
-        $Version = [regex]::Match($section.Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+    if ($SigningKeyPath) { throw 'AMD builds do not publish an official OTA manifest' }
+    $desktopVersion = (Get-Content -Raw (Join-Path $desktop 'package.json') | ConvertFrom-Json).version
+    $tauriVersion = (Get-Content -Raw (Join-Path $desktop 'src-tauri/tauri.conf.json') | ConvertFrom-Json).version
+    $rustManifest = [IO.File]::ReadAllText((Join-Path $desktop 'src-tauri/Cargo.toml'))
+    $rustVersion = [regex]::Match($rustManifest, '(?m)^version = "([^"]+)"').Groups[1].Value
+    if (!$Version) { $Version = $desktopVersion }
+    if ($Version -cnotmatch '^\d+\.\d+\.\d+-amd\.[1-9]\d*$' -or
+        $Version -cne $desktopVersion -or $Version -cne $tauriVersion -or $Version -cne $rustVersion) {
+        throw 'Expected the same X.Y.Z-amd.N version in the frontend, Tauri, Rust and ZIP'
     }
-    if ($Version -notmatch '\A\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?\z') { throw 'Invalid version' }
     $name = "HinomoStudio-v$Version-windows-x64-portable"
     $common = git rev-parse --path-format=absolute --git-common-dir
     Assert-ExitCode 'git rev-parse'
@@ -159,13 +162,6 @@ try {
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hash -or
             [IO.File]::ReadAllText("$archive.sha256").TrimEnd() -cne $checksum) {
             throw 'SHA-256 verification failed'
-        }
-        if ($SigningKeyPath) {
-            node (Join-Path $PSScriptRoot 'sign-update.mjs') $SigningKeyPath $Version $archive (Join-Path $unpack $name)
-            Assert-ExitCode 'sign and verify manifest'
-            foreach ($file in 'update-manifest.json', 'update-manifest.json.sig') {
-                [IO.File]::Copy((Join-Path $temp $file), (Join-Path $output $file), $true)
-            }
         }
         [IO.File]::Copy($archive, $zip, $true)
         [IO.File]::Copy("$archive.sha256", "$zip.sha256", $true)
