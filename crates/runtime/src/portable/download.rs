@@ -23,7 +23,8 @@ async fn asset(client: &reqwest::Client, tag: &str, name: &str, max: u64) -> Res
             || name == format!("HinomoStudio-{tag}-windows-x64-portable.zip"),
     )?;
     let mut url = Url::parse(&format!(
-        "https://github.com/Cayde-20/hinomo-studio/releases/download/{tag}/{name}"
+        "https://github.com/{}/releases/download/{tag}/{name}",
+        crate::updates::APP_REPO
     ))
     .map_err(|_| Security)?;
     for _ in 0..=4 {

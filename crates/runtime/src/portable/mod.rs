@@ -56,13 +56,13 @@ fn hex(bytes: &[u8]) -> String {
 fn hash(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
 }
-fn version(v: &str) -> Result<(u64, u64, u64)> {
+fn version(v: &str) -> Result<(u64, u64, u64, u64)> {
     require(!v.starts_with('v'))?;
     crate::updates::parse_semver(v).ok_or(Security)
 }
 fn release(tag: &str) -> Result<&str> {
     let v = tag.strip_prefix('v').ok_or(Security)?;
-    if version(v)? <= (1, 2, 3) {
+    if version(v)? < (1, 3, 0, 2) {
         return Err(Manual);
     }
     require(version(v)? > version(CURRENT)?)?;
@@ -144,7 +144,7 @@ fn verify(
         .map_err(|_| Security)?;
     require(
         m.manifest_version == 1
-            && m.product_id == "hinomo-studio"
+            && m.product_id == "hinomo-studio-amd"
             && m.platform == "windows-x64-portable"
             && m.tag == tag
             && m.version == v
@@ -314,7 +314,7 @@ fn locations(exe: &Path) -> Result<(PathBuf, PathBuf)> {
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(Permission)?);
     require(base.is_absolute())?;
     let id = hash(root.as_os_str().as_encoded_bytes());
-    let home = base.join("HinomoStudioUpdater").join(id);
+    let home = base.join("HinomoStudioAMDUpdater").join(id);
     inspect(&home)?;
     Ok((root.into(), home))
 }
@@ -359,16 +359,6 @@ fn health_id() -> Result<Option<String>> {
         return Err(Recovery);
     }
     Ok(Some(id))
-}
-
-/// Refuse to open an interrupted official installation. Never replay its journal.
-pub fn check_manual_install() -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let marker = exe.parent().ok_or(Recovery)?.join(transaction::MARKER);
-    if inspect(&marker).map_err(|_| Recovery)?.is_some() {
-        return Err(Recovery);
-    }
-    Ok(())
 }
 
 pub fn startup() -> Result<Option<fs::File>> {

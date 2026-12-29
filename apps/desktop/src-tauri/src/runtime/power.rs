@@ -107,7 +107,6 @@ pub(super) enum PowerState {
     Idle,
     Countdown(CancellationToken),
     Executing,
-    #[cfg(test)]
     Updating,
 }
 
@@ -135,7 +134,6 @@ impl AppRuntime {
     ) -> Result<std::sync::MutexGuard<'_, PowerState>, String> {
         let guard = self.lock_power()?;
         match &*guard {
-            #[cfg(test)]
             PowerState::Updating => return Err("update in progress".into()),
             PowerState::Executing => return Err("power action in progress".into()),
             PowerState::Countdown(token) => token.cancel(),
@@ -144,7 +142,6 @@ impl AppRuntime {
         Ok(guard)
     }
 
-    #[cfg(test)]
     pub(crate) fn reserve_update(
         &self,
     ) -> Result<UpdateReservation<'_>, hinomo_runtime::portable::Error> {
@@ -299,9 +296,7 @@ impl AppRuntime {
     }
 }
 
-#[cfg(test)]
 pub(crate) struct UpdateReservation<'a>(&'a AppRuntime);
-#[cfg(test)]
 impl Drop for UpdateReservation<'_> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.0.lock_power() {

@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0--amd.1-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0--amd.2-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -57,12 +57,12 @@ Windows 11 x64, Microsoft Edge WebView2 Runtime, NVIDIA CUDA 또는 AMD ROCm을 
 
 PATH에 `ffmpeg`와 `ffprobe`가 없어도 앱 실행 후 상단 안내 배너나 엔진 설정에서 **FFmpeg 자동 설치** 버튼으로 내려받아 체크섬을 검증한 뒤 바로 사용할 수 있습니다. 자동 설치 시 두 파일은 앱 데이터 폴더의 `<data_dir>/tools/ffmpeg/bin`에 저장됩니다. 수동으로 준비할 때는 `ffmpeg.exe`와 `ffprobe.exe`를 모두 해당 위치에 넣거나 두 파일이 있는 폴더를 `PATH`에 추가해 주세요.
 
-**수동 설치 전용입니다.** 앱을 닫고 AMD ZIP 전체를 별도의 새 폴더에 압축 해제하세요. 공식판 설치 폴더와 분리하세요. 기본 설정에서는 두 버전이 기존 작업 데이터와 모델을 공유합니다.
+**처음 설치하거나 v1.3.0-amd.1에서 이전하는 경우** SHA-256을 확인하고 ZIP 전체를 공식판과 분리된 새 폴더에 압축 해제하세요. 기본 설정에서는 기존 데이터와 모델을 공유합니다. v1.3.0-amd.2부터 이 포크의 서명된 업데이트를 앱에서 설치할 수 있습니다.
 
 1. ZIP과 `.sha256` 파일을 같은 폴더에 내려받아 주세요. 해당 폴더에서 다음 명령을 실행하고 결과가 `True`인지 확인해 주세요.
 
 ```powershell
-$zip = 'HinomoStudio-v1.3.0-amd.1-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.3.0-amd.2-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -274,7 +274,7 @@ Hinomo는 `hipInfo`에서 외장 Radeon을 우선 선택합니다. 시스템에�
   기본 위치에 설치했다면 모델 경로를 비워 두세요. SD 1.5는 `Inference steps`를 20으로 설정해 짧은 구간부터 확인해 보세요. 프레임마다 같은 초기 노이즈를 사용해 깜빡임을 줄입니다. 안전성 검사기가 출력을 차단하면 해당 영역은 원본으로 유지하고 작업당 한 번 경고합니다.
   [공식 DiffuEraser](https://github.com/lixiaowen-xw/DiffuEraser)의 `brushnet`과 `unet_main`만 있는 폴더에는 `model_index.json`이 없습니다. 이 가중치로 영상 전체를 복원하려면 공식 파이프라인과 추가 모델이 필요합니다.
 - **NVIDIA RTX Video SDK (BYOB, 고급 옵션)** — MPC-BE 등에서 실시간 업스케일링으로 재생할 때는 필요 없습니다. 파일을 재인코딩할 때만 선택적으로 등록해 주세요.
-- **AMD 앱 업데이트** — 엔진 설정에서 AMD 릴리즈를 열고 새 버전을 직접 내려받으세요. 공식 OTA 서비스는 사용하지 않습니다.
+- **AMD 앱 업데이트** — 엔진 설정에서 `kjm0202/hinomo-studio`의 최신 버전을 확인합니다. AMD 전용 키로 서명한 더 높은 `vX.Y.Z-amd.N` 버전만 설치합니다. 업데이트 전에 서명과 파일 해시를 검증합니다. 프라이빗 모드에서는 자동 확인과 설치를 차단합니다.
 - **업스트림 업데이트 알림** — 엔진 설정에서 kukkiri, SeedVR2, ProPainterX, FlashVSR+의 새 커밋을 확인하고 변경 내역 링크를 열거나 현재 검증 버전을 유지할 수 있습니다. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회만 허용합니다.
 
 ### v1.3.0 안정성 개선
@@ -329,7 +329,7 @@ cargo build -p hinomo-desktop --release --locked --features custom-protocol
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-스크립트가 포터블 ZIP을 검증하고 SHA-256 체크섬을 생성합니다. AMD 배포판은 서명된 OTA 매니페스트를 발행하지 않습니다.
+패키징 스크립트는 ZIP을 검증하고 SHA-256 체크섬을 생성합니다. 배포 워크플로가 전용 `amd-ota` 환경에서 매니페스트에 서명한 뒤 ZIP, 체크섬, 매니페스트, 서명 파일을 함께 게시합니다.
 
 ## 검증 범위 및 플랫폼 지원
 

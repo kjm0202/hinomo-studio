@@ -8,11 +8,13 @@ const managed = readFileSync(new URL("./portable-files.txt", import.meta.url), "
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 
 function signPackage() {
-  const key = createPrivateKey(readFileSync(keyPath));
+  const key = keyPath === "-"
+    ? createPrivateKey({ key: Buffer.from(process.env.HINOMO_AMD_SIGNING_KEY, "base64"), format: "der", type: "pkcs8" })
+    : createPrivateKey(readFileSync(keyPath));
   const publicKey = createPublicKey(key);
   const raw = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url").toString("hex");
   const key_id = Object.keys(keys).find(id => keys[id] === raw);
-  if (key.asymmetricKeyType !== "ed25519" || !key_id || !/^\d+\.\d+\.\d+$/.test(version) ||
+  if (key.asymmetricKeyType !== "ed25519" || !key_id || !/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-amd\.[1-9]\d*$/.test(version) ||
       basename(archive) !== `HinomoStudio-v${version}-windows-x64-portable.zip`) {
     throw Error();
   }
@@ -22,9 +24,9 @@ function signPackage() {
     return { path, size: bytes.length, sha256: digest(bytes) };
   });
   const bytes = Buffer.from(JSON.stringify({
-    manifest_version: 1, product_id: "hinomo-studio", platform: "windows-x64-portable",
+    manifest_version: 1, product_id: "hinomo-studio-amd", platform: "windows-x64-portable",
     version, tag: "v" + version, key_id, published_at: new Date().toISOString(),
-    min_updater_version: "1.3.0", zip_filename: basename(archive), zip_size: zip.length,
+    min_updater_version: "1.3.0-amd.2", zip_filename: basename(archive), zip_size: zip.length,
     zip_sha256: digest(zip), files,
   }, null, 2) + "\n");
   const path = join(dirname(archive), "update-manifest.json");

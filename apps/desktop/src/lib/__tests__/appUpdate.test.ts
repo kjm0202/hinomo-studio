@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { portableView, checkPortableStartup, showRecoveryNotice, portableAction, portableFailure, appUpdateResult, appVersionLabel, currentAppVersionLabel, sessionDismissal, shouldShowAppUpdateBanner } from "../appUpdate.ts";
+import { localAppVersion, portableView, checkPortableStartup, showRecoveryNotice, portableAction, portableFailure, appUpdateResult, appVersionLabel, currentAppVersionLabel, sessionDismissal, shouldShowAppUpdateBanner } from "../appUpdate.ts";
 import { checkAppUpdate, dismissAppUpdate, openAppRelease } from "../tauriBridge.ts";
 import type { AppUpdate } from "../types.ts";
 
@@ -46,10 +46,10 @@ test("Private manual results stay session-only after returning to normal mode", 
 });
 
 test("Current version survives an interrupted initial update check", async () => {
-  assert.equal(currentAppVersionLabel(null), "v1.3.0-amd.1");
+  assert.equal(currentAppVersionLabel(null), `v${localAppVersion}`);
   const preview = await checkAppUpdate(false, false);
-  assert.equal(currentAppVersionLabel({ ...preview, current_version: "" }), "v1.3.0-amd.1");
-  assert.equal(currentAppVersionLabel(preview), "v1.3.0-amd.1");
+  assert.equal(currentAppVersionLabel({ ...preview, current_version: "" }), `v${localAppVersion}`);
+  assert.equal(currentAppVersionLabel(preview), `v${localAppVersion}`);
 });
 
 test("Portable replacement never offers manual installation after a security failure", () => {

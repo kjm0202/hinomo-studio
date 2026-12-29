@@ -110,7 +110,7 @@ impl UpdatePrivacy {
 }
 
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const APP_REPO: &str = "Cayde-20/hinomo-studio";
+pub(crate) const APP_REPO: &str = "kjm0202/hinomo-studio";
 const TTL: u64 = 86400;
 const CACHE: &str = "update-cache-amd.json";
 
@@ -152,23 +152,35 @@ pub struct AppUpdate {
     pub auto_check_updates: bool,
 }
 
-pub(crate) fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
-    let mut number = || {
-        let part = parts.next()?;
+/// Compare AMD releases numerically, including the channel revision (e.g. 10 > 2).
+pub(crate) fn parse_semver(tag: &str) -> Option<(u64, u64, u64, u64)> {
+    fn number(part: &str) -> Option<u64> {
         if (part.len() > 1 && part.starts_with('0'))
             || !part.bytes().all(|byte| byte.is_ascii_digit())
         {
             return None;
         }
-        part.parse::<u64>().ok()
-    };
-    let version = (number()?, number()?, number()?);
+        part.parse().ok()
+    }
+    let (base, revision) = tag.strip_prefix('v').unwrap_or(tag).split_once("-amd.")?;
+    let revision = number(revision).filter(|value| *value > 0)?;
+    let mut parts = base.split('.');
+    let version = (
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+        revision,
+    );
     parts.next().is_none().then_some(version)
 }
 
+fn release_version(tag: &str) -> Option<(u64, u64, u64, u64)> {
+    tag.strip_prefix('v')?;
+    parse_semver(tag)
+}
+
 pub fn app_release_url(latest_tag: &str) -> Option<String> {
-    parse_semver(latest_tag)?;
+    release_version(latest_tag)?;
     Some(format!(
         "https://github.com/{APP_REPO}/releases/tag/{latest_tag}"
     ))
@@ -273,7 +285,7 @@ impl Cache {
         }
         let (Some(current), Some(latest)) = (
             parse_semver(current_version),
-            parse_semver(&self.app.latest_tag),
+            release_version(&self.app.latest_tag),
         ) else {
             return report;
         };
@@ -394,7 +406,7 @@ fn parse_release(value: &serde_json::Value, etag: Option<String>) -> Response {
         return Err(());
     }
     let tag = value["tag_name"].as_str().ok_or(())?;
-    parse_semver(tag).ok_or(())?;
+    release_version(tag).ok_or(())?;
     let summary = value["name"]
         .as_str()
         .filter(|name| !name.is_empty())
@@ -532,7 +544,7 @@ async fn check_app_with(
     let etag = entry
         .etag
         .clone()
-        .filter(|_| parse_semver(&entry.latest_tag).is_some());
+        .filter(|_| release_version(&entry.latest_tag).is_some());
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(cache.app_report(current_version, true)),
@@ -682,24 +694,31 @@ mod tests {
     fn app_semver_order_and_safe_release_urls() {
         let tmp = tempfile::tempdir().unwrap();
         let mut cache = Cache::load(tmp.path()).unwrap();
-        cache.app.latest_tag = "v1.10.0".into();
+        cache.app.latest_tag = "v1.3.0-amd.10".into();
         for (current, status) in [
-            ("1.2.2", "update_available"),
-            ("v1.10.0", "up_to_date"),
-            ("1.10.1", "up_to_date"),
+            ("1.3.0-amd.2", "update_available"),
+            ("v1.3.0-amd.10", "up_to_date"),
+            ("1.4.0-amd.1", "up_to_date"),
             ("1.2.2-alpha", "unavailable"),
         ] {
             assert_eq!(cache.app_report(current, false).status, status);
         }
-        for tag in ["v1.2.3", "1.10.0", "0.0.0"] {
+        for tag in ["v1.3.0-amd.2", "v1.10.0-amd.1", "v1.3.0-amd.10"] {
             assert_eq!(
                 app_release_url(tag).unwrap(),
-                format!("https://github.com/Cayde-20/hinomo-studio/releases/tag/{tag}")
+                format!("https://github.com/kjm0202/hinomo-studio/releases/tag/{tag}")
             );
         }
         for tag in [
             "",
-            "v01.02.003",
+            "v1.3.0",
+            "v2.0.0",
+            "v1.3.0-amd.0",
+            "v1.3.0-amd.02",
+            "v1.3.0-amd.1/..",
+            "v1.3.0-amd.2+build",
+            "1.3.0-amd.2",
+            "v01.02.003-amd.1",
             "01.2.3",
             "1.02.3",
             "1.2.003",
@@ -730,20 +749,21 @@ mod tests {
 
     #[test]
     fn app_release_filters_and_summary() {
-        let mut value = serde_json::json!({"tag_name":"1.2.3","html_url":"https://example.org/"});
+        let mut value =
+            serde_json::json!({"tag_name":"v1.2.3-amd.1","html_url":"https://example.org/"});
         let (tag, summary, _) = parse_release(&value, None).unwrap().unwrap();
-        assert_eq!(tag, "1.2.3");
-        assert_eq!(summary, "1.2.3");
-        value["tag_name"] = "1.10.0".into();
+        assert_eq!(tag, "v1.2.3-amd.1");
+        assert_eq!(summary, "v1.2.3-amd.1");
+        value["tag_name"] = "v1.10.0-amd.1".into();
         let mut cache = Cache::load(tempfile::tempdir().unwrap().path()).unwrap();
         cache.app.latest_tag = parse_release(&value, None).unwrap().unwrap().0;
-        let report = cache.app_report("1.2.2", false);
+        let report = cache.app_report("1.2.2-amd.1", false);
         assert_eq!(report.status, "update_available");
-        assert_eq!(report.latest_tag, "1.10.0");
-        assert_eq!(report.latest_version, "1.10.0");
+        assert_eq!(report.latest_tag, "v1.10.0-amd.1");
+        assert_eq!(report.latest_version, "1.10.0-amd.1");
         assert_eq!(
             report.release_url,
-            "https://github.com/Cayde-20/hinomo-studio/releases/tag/1.10.0"
+            "https://github.com/kjm0202/hinomo-studio/releases/tag/v1.10.0-amd.1"
         );
         value["name"] = format!(
             "{}
@@ -770,7 +790,7 @@ body",
         let check = |manual, offline, response: Response, expected_etag: Option<&'static str>| {
             check_app_with(
                 data,
-                "1.2.2",
+                "1.2.2-amd.1",
                 &privacy,
                 false,
                 manual,
@@ -785,7 +805,7 @@ body",
             false,
             false,
             Ok(Some((
-                "v1.2.3".into(),
+                "v1.2.3-amd.1".into(),
                 "release".into(),
                 Some("test".into()),
             ))),
@@ -794,7 +814,7 @@ body",
         .await
         .unwrap();
         assert_eq!(fresh.status, "update_available");
-        assert_eq!(fresh.latest_version, "1.2.3");
+        assert_eq!(fresh.latest_version, "1.2.3-amd.1");
         assert_eq!(
             check(false, false, Err(()), None).await.unwrap().status,
             "update_available"
@@ -808,10 +828,10 @@ body",
         cache.save(data).unwrap();
         let reused = check(false, false, Ok(None), Some("test")).await.unwrap();
         assert_eq!(reused.summary, "release");
-        assert!(dismiss_app(data, "1.2.2", "v1.2.4", &privacy)
+        assert!(dismiss_app(data, "1.2.2-amd.1", "v1.2.4-amd.1", &privacy)
             .await
             .is_err());
-        dismiss_app(data, "1.2.2", "v1.2.3", &privacy)
+        dismiss_app(data, "1.2.2-amd.1", "v1.2.3-amd.1", &privacy)
             .await
             .unwrap();
         assert_eq!(
@@ -825,7 +845,7 @@ body",
         let next = check(
             true,
             false,
-            Ok(Some(("v1.2.4".into(), String::new(), None))),
+            Ok(Some(("v1.2.4-amd.1".into(), String::new(), None))),
             Some("test"),
         )
         .await
@@ -842,7 +862,7 @@ body",
         for (private, manual) in [(true, false), (false, false), (true, true), (false, true)] {
             let report = check_app_with(
                 data,
-                "1.2.2",
+                "1.2.2-amd.1",
                 &privacy,
                 private,
                 manual,
@@ -851,7 +871,7 @@ body",
                     assert!(!private || manual);
                     privacy.set_private(true);
                     privacy.set_private(false);
-                    Ok(Some(("v1.2.3".into(), String::new(), None)))
+                    Ok(Some(("v1.2.3-amd.1".into(), String::new(), None)))
                 },
             )
             .await
@@ -869,9 +889,15 @@ body",
         set_auto(data, false).await.unwrap();
         let original = fs::read(&file).unwrap();
         privacy.set_private(true);
-        let report = check_app_with(data, "1.2.2", &privacy, false, true, false, async |_, _| {
-            Ok(Some(("v1.2.3".into(), String::new(), None)))
-        })
+        let report = check_app_with(
+            data,
+            "1.2.2-amd.1",
+            &privacy,
+            false,
+            true,
+            false,
+            async |_, _| Ok(Some(("v1.2.3-amd.1".into(), String::new(), None))),
+        )
         .await
         .unwrap();
         assert_eq!(report.status, "update_available");
@@ -889,7 +915,7 @@ body",
         assert_eq!(cache.repos["repo"].latest_rev, "old");
         assert_eq!(cache.dismissed["engine"], "old");
         assert!(cache.dismissed_app_tag.is_none());
-        assert_eq!(cache.app_report("1.2.2", false).status, "unavailable");
+        assert_eq!(cache.app_report("1.2.2-amd.1", false).status, "unavailable");
     }
 
     #[tokio::test]
@@ -900,11 +926,11 @@ body",
             let privacy = UpdatePrivacy::default();
             let guard = LOCK.lock().await;
             let mut cache = Cache::load(data).unwrap();
-            cache.app.latest_tag = "v1.2.3".into();
+            cache.app.latest_tag = "v1.2.3-amd.1".into();
             cache.save(data).unwrap();
             let path = state_file(data, CACHE).unwrap();
             let original = fs::read(&path).unwrap();
-            let pending = dismiss_app(data, "1.2.2", "v1.2.3", &privacy);
+            let pending = dismiss_app(data, "1.2.2-amd.1", "v1.2.3-amd.1", &privacy);
             tokio::pin!(pending);
             tokio::select! {
                 biased;

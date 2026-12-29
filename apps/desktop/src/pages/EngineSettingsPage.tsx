@@ -1098,7 +1098,7 @@ function EngineSettingsContent({
                     <Button size="sm" variant="secondary" icon={<Icon icon={ArrowPathIcon} size="xsm" />}
                       label={t("checkUpdates")} isLoading={checking} isDisabled={!isTauriRuntime() || checking}
                       onClick={() => void updateReport(checkEngineUpdates(privateMode, true))} />
-                    <Switch label={t("autoCheckUpdates")} value={!privateMode && (report?.auto_check_updates ?? true)}
+                    <Switch label={t("autoCheckUpdates")} value={!privateMode && (appUpdate?.auto_check_updates ?? report?.auto_check_updates ?? true)}
                       isDisabled={privateMode || checking || appChecking || portable.running || !isTauriRuntime()}
                       onChange={enabled => void updateReport(setAutoCheckUpdates(enabled))} />
                     <Switch label={t("showPlanned")} value={showPlanned} onChange={setShowPlanned} />

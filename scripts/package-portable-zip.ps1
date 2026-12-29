@@ -94,10 +94,10 @@ Push-Location -LiteralPath $root
 try {
     $theme = Join-Path $desktop 'astryx-themes.ts'
     if ([IO.File]::ReadAllBytes($theme) -contains 13) { throw 'astryx-themes.ts must use LF' }
-    if ($SigningKeyPath) { throw 'AMD builds do not publish an official OTA manifest' }
+    if ($SigningKeyPath) { throw 'AMD release signing is restricted to the separate Actions signing job' }
     $desktopVersion = (Get-Content -Raw (Join-Path $desktop 'package.json') | ConvertFrom-Json).version
     $tauriVersion = (Get-Content -Raw (Join-Path $desktop 'src-tauri/tauri.conf.json') | ConvertFrom-Json).version
-    $rustManifest = [IO.File]::ReadAllText((Join-Path $desktop 'src-tauri/Cargo.toml'))
+    $rustManifest = [IO.File]::ReadAllText((Join-Path $root 'Cargo.toml'))
     $rustVersion = [regex]::Match($rustManifest, '(?m)^version = "([^"]+)"').Groups[1].Value
     if (!$Version) { $Version = $desktopVersion }
     if ($Version -cnotmatch '^\d+\.\d+\.\d+-amd\.[1-9]\d*$' -or

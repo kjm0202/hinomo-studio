@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0--amd.1-2563eb">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.3.0--amd.2-2563eb">
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
@@ -57,12 +57,12 @@ Use Windows 11 x64 with Microsoft Edge WebView2 Runtime, a GPU compatible with N
 
 If `ffmpeg` and `ffprobe` are not on PATH yet, click **Install FFmpeg** in the top banner or Engine Settings after launching the app to download and verify them automatically. Automatic installation saves both tools to `<data_dir>/tools/ffmpeg/bin` in the app data folder. For manual setup, put both `ffmpeg.exe` and `ffprobe.exe` there or add their folder to `PATH`.
 
-**Manual installation only.** Close Hinomo and extract the entire AMD ZIP into its own new folder. Keep official builds in a separate folder. By default both builds use the same local library and models.
+**First install or upgrading from v1.3.0-amd.1** · Verify the checksum, then extract the entire ZIP to a new folder. Keep official builds separate. By default the library and models are shared. v1.3.0-amd.2 and later can install signed updates from this fork.
 
 1. Download the ZIP and its `.sha256` file into the same folder. Run the following in PowerShell and continue only if it prints `True`.
 
 ```powershell
-$zip = 'HinomoStudio-v1.3.0-amd.1-windows-x64-portable.zip'
+$zip = 'HinomoStudio-v1.3.0-amd.2-windows-x64-portable.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 (Get-Content -LiteralPath "$zip.sha256" -Raw).TrimEnd() -ceq "$hash  $zip"
 ```
@@ -274,7 +274,7 @@ The table lists nominal VRAM capacity. When Windows and HIP both report free mem
   Leave the model path empty for the default location. For SD 1.5, try 20 `Inference steps` on a short clip first. The adapter starts each frame with the same noise to reduce flicker. When the safety checker flags a result, it keeps the original pixels in the affected regions and warns once per job.
   The [official DiffuEraser](https://github.com/lixiaowen-xw/DiffuEraser) checkpoint folder containing only `brushnet` and `unet_main` lacks `model_index.json`. Video inpainting with those weights requires the upstream pipeline and additional models.
 - **NVIDIA RTX Video SDK (BYOB, advanced option)** — Register your SDK only if you want to re-encode files with it. Real-time upscaling in players such as MPC-BE requires no SDK setup here.
-- **AMD app updates** — Open AMD releases in Engine Settings to download a new build manually. This build does not use the official OTA service.
+- **AMD app updates** — Engine Settings checks the latest release of `kjm0202/hinomo-studio`. Only newer `vX.Y.Z-amd.N` releases signed with the AMD channel key can be installed. The updater verifies the signature and hashes before replacing managed files. Private mode blocks automatic checks and installation.
 - **Upstream update alerts** — Engine Settings checks for new commits in kukkiri, SeedVR2, ProPainterX and FlashVSR+. Open the changelog link or keep the current verified version. Private mode blocks automatic checks and allows manual checks only.
 
 ### Reliability in v1.3.0
@@ -329,7 +329,7 @@ Run the [packaging script](scripts/package-portable-zip.ps1) from the repository
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-The script verifies the portable archive and writes its SHA-256 checksum. AMD distributions omit signed update manifests.
+The packaging script verifies the portable ZIP and produces its SHA-256 checksum. The release workflow signs the update manifest in the restricted `amd-ota` environment and publishes the ZIP, checksum, manifest and signature.
 
 ## Verification Scope & Platform Support
 

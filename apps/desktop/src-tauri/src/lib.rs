@@ -99,6 +99,45 @@ async fn save_engine_paths(
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn portable_status(
+    state: State<'_, Arc<AppRuntime>>,
+    privacy: State<'_, updates::UpdatePrivacy>,
+    latest_tag: String,
+) -> Result<(), portable::Error> {
+    if privacy.is_private() {
+        return Err(portable::Error::Private);
+    }
+    portable::preflight(&latest_tag, cfg!(feature = "custom-protocol"))?;
+    let _reservation = state.reserve_update()?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn apply_portable_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntime>>,
+    privacy: State<'_, updates::UpdatePrivacy>,
+    latest_tag: String,
+) -> Result<(), portable::Error> {
+    if privacy.is_private() {
+        return Err(portable::Error::Private);
+    }
+    let reservation = state.reserve_update()?;
+    portable::prepare(
+        &latest_tag,
+        cfg!(feature = "custom-protocol"),
+        &privacy,
+        |stage| {
+            let _ = app.emit("portable-progress", stage);
+        },
+    )
+    .await?;
+    std::mem::forget(reservation);
+    app.exit(0);
+    Ok(())
+}
+
 #[derive(Default)]
 struct StartupGate(std::sync::OnceLock<Result<(), portable::Error>>);
 
@@ -110,7 +149,7 @@ impl StartupGate {
 
 #[tauri::command]
 async fn confirm_portable_health(gate: State<'_, Arc<StartupGate>>) -> Result<(), portable::Error> {
-    *gate.0.get_or_init(portable::check_manual_install)
+    *gate.0.get_or_init(portable::health)
 }
 
 #[tauri::command]
@@ -118,21 +157,44 @@ fn set_private_mode(privacy: State<'_, updates::UpdatePrivacy>, private_mode: bo
     privacy.set_private(private_mode);
 }
 
-// Independent manual distribution. Never query the upstream feed or use its cache.
 #[tauri::command]
-fn check_app_update(force_manual: bool) -> Result<updates::AppUpdate, String> {
-    if force_manual {
-        open_github_url("https://github.com/kjm0202/hinomo-studio/releases".into())?;
-    }
-    Ok(updates::AppUpdate {
-        status: "unavailable",
-        current_version: env!("CARGO_PKG_VERSION").into(),
-        latest_version: String::new(),
-        latest_tag: String::new(),
-        summary: String::new(),
-        release_url: String::new(),
-        auto_check_updates: false,
-    })
+async fn check_app_update(
+    privacy: State<'_, updates::UpdatePrivacy>,
+    state: State<'_, Arc<AppRuntime>>,
+    private_mode: bool,
+    force_manual: bool,
+) -> Result<updates::AppUpdate, String> {
+    updates::check_app(
+        state.data_dir(),
+        env!("CARGO_PKG_VERSION"),
+        &privacy,
+        private_mode,
+        force_manual,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn dismiss_app_update(
+    privacy: State<'_, updates::UpdatePrivacy>,
+    state: State<'_, Arc<AppRuntime>>,
+    latest_tag: String,
+) -> Result<updates::AppUpdate, String> {
+    updates::dismiss_app(
+        state.data_dir(),
+        env!("CARGO_PKG_VERSION"),
+        &latest_tag,
+        &privacy,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_app_release(latest_tag: String) -> Result<(), String> {
+    let url = updates::app_release_url(&latest_tag).ok_or("invalid release tag")?;
+    open_github_url(url)
 }
 
 #[tauri::command]
@@ -492,8 +554,12 @@ fn run_with_gate(failure: Option<portable::Error>) {
         list_engines,
         save_engine_paths,
         set_private_mode,
+        portable_status,
+        apply_portable_update,
         confirm_portable_health,
         check_app_update,
+        dismiss_app_update,
+        open_app_release,
         check_engine_updates,
         set_auto_check_updates,
         dismiss_engine_update,

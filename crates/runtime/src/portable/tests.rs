@@ -3,7 +3,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use std::process::Command;
 use zip::write::SimpleFileOptions;
 
-const TAG: &str = "v9.0.0";
+const TAG: &str = "v9.0.0-amd.1";
 fn entry(path: &str, data: &[u8]) -> Entry {
     Entry {
         path: path.into(),
@@ -24,9 +24,9 @@ fn package(paths: &[&str]) -> (Manifest, Vec<u8>) {
     (
         Manifest {
             manifest_version: 1,
-            product_id: "hinomo-studio".into(),
+            product_id: "hinomo-studio-amd".into(),
             platform: "windows-x64-portable".into(),
-            version: "9.0.0".into(),
+            version: "9.0.0-amd.1".into(),
             tag: TAG.into(),
             key_id: "ci".into(),
             published_at: "2026-01-01T00:00:00Z".into(),
@@ -55,7 +55,7 @@ fn signed_bytes_key_and_version_floor() {
     assert!(verify(&bytes, &[], TAG, CURRENT, &keys).is_err());
     assert!(verify(&[], &sig, TAG, CURRENT, &keys).is_err());
     assert!(verify(&bytes, &sig, TAG, CURRENT, &super::keys()).is_err());
-    assert!(verify(&bytes, &sig, TAG, "10.0.0", &keys).is_err());
+    assert!(verify(&bytes, &sig, TAG, "10.0.0-amd.1", &keys).is_err());
     assert!(verify(
         &bytes,
         &sig,
@@ -66,7 +66,13 @@ fn signed_bytes_key_and_version_floor() {
     .is_err());
     bytes.push(b' ');
     assert!(verify(&bytes, &sig, TAG, CURRENT, &keys).is_err());
-    for v in [CURRENT, "1.2.2", "01.3.0", "9.0.0/evil"] {
+    for v in [
+        CURRENT,
+        "1.3.0-amd.1",
+        "9.0.0",
+        "01.3.0-amd.2",
+        "9.0.0-amd.1/evil",
+    ] {
         m.version = v.into();
         m.tag = format!("v{v}");
         m.zip_filename = format!("HinomoStudio-{}-windows-x64-portable.zip", m.tag);
@@ -390,7 +396,7 @@ fn windows_parent_handoff_verifies_staged_release_before_exit() {
  fn main(){
  let id=std::env::args().nth(2).unwrap();
  let dir=std::env::current_exe().unwrap().parent().unwrap().to_owned();
- let state=dir.parent().unwrap().join("local/HinomoStudioUpdater");
+ let state=dir.parent().unwrap().join("local/HinomoStudioAMDUpdater");
  let home=std::fs::read_dir(state).unwrap().next().unwrap().unwrap().path();
  std::fs::write(home.join(format!("tx-{id}/healthy")),std::process::id().to_string()).unwrap();
  std::thread::sleep(std::time::Duration::from_millis(450));
@@ -414,7 +420,7 @@ fn windows_parent_handoff_verifies_staged_release_before_exit() {
         .status()
         .unwrap()
         .success());
-    let home = fs::read_dir(base.join("local/HinomoStudioUpdater"))
+    let home = fs::read_dir(base.join("local/HinomoStudioAMDUpdater"))
         .unwrap()
         .next()
         .unwrap()
@@ -650,7 +656,7 @@ fn pending_health_requires_helper_target_and_commit() {
         let root = tmp.path().join("install");
         let local = tmp.path().join("local");
         let home = local
-            .join("HinomoStudioUpdater")
+            .join("HinomoStudioAMDUpdater")
             .join(hash(root.as_os_str().as_encoded_bytes()));
         for (path, _, _) in OWNED {
             let source = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -716,7 +722,7 @@ fn moved_install_blocks_incomplete_updates_and_accepts_verified_completion() {
         let root = tmp.path().join("install");
         let local = tmp.path().join("local");
         let home = local
-            .join("HinomoStudioUpdater")
+            .join("HinomoStudioAMDUpdater")
             .join(hash(root.as_os_str().as_encoded_bytes()));
         for (path, _, _) in OWNED {
             let source = Path::new(env!("CARGO_MANIFEST_DIR"))
