@@ -7,13 +7,14 @@ param(
     [switch]$RunNvencSuite,
     [switch]$RunAmfSuite,
     [switch]$ListNvencTests,
+    [switch]$ListAmfTests,
     [switch]$KeepRawLog
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-if (@($DryRun, $RunRealLama, $RunRealLamaRocm, $RunNvencSuite, $RunAmfSuite, $ListNvencTests | Where-Object { $_ }).Count -gt 1) {
+if (@($DryRun, $RunRealLama, $RunRealLamaRocm, $RunNvencSuite, $RunAmfSuite, $ListNvencTests, $ListAmfTests | Where-Object { $_ }).Count -gt 1) {
     throw 'Choose only one verification mode.'
 }
 
@@ -41,7 +42,9 @@ $nvencTests = @(
     'm3b_parallel_remote_local_fallback_dual_srt_and_soft_mux'
     'diffusion_three_stage_chaining_checkpoint_resume_and_queue_stability'
 )
+$amfTests = $nvencTests + 'h264_amf_and_hevc_amf_hardware_encode_roundtrip'
 if ($ListNvencTests) { return $nvencTests }
+if ($ListAmfTests) { return $amfTests }
 
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $redactions = [ordered]@{
@@ -79,7 +82,7 @@ function Assert-NoSensitivePaths([string]$Text) {
     }
 }
 
-function Invoke-Native([string]$Name, [string]$Arguments) {
+function Invoke-Native([string]$Name, [string]$Arguments, [hashtable]$Overrides = @{}) {
     $command = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if ($null -eq $command) { return $null }
@@ -94,9 +97,16 @@ function Invoke-Native([string]$Name, [string]$Arguments) {
         $process.StartInfo.CreateNoWindow = $true
         $process.StartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
         $process.StartInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+        foreach ($key in $Overrides.Keys) {
+            $process.StartInfo.EnvironmentVariables[$key] = $Overrides[$key]
+        }
         [void]$process.Start()
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
+        if ($Name -in 'nvidia-smi', 'hipInfo' -and !$process.WaitForExit(5000)) {
+            $process.Kill()
+            return $null
+        }
         $process.WaitForExit()
         return @{
             exit_code = $process.ExitCode
@@ -127,29 +137,41 @@ function Read-Roi([string]$Json) {
     }
 }
 
+function Read-Encoders([string]$Log) {
+    [regex]::Matches($Log, '(?m)^\[GPU\] Verified encoder: ((?:hevc|h264|av1)_(?:nvenc|amf))\r?$') |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+}
+
 function Read-LamaLog([string]$Log, $Scenario) {
     $evidence = $Scenario.evidence
     $metrics = $Scenario.metrics
+    $isRocm = $Scenario.id -ceq 'm2_wave3_real_lama_rocm_vertical_e2e'
+    $backend = if ($isRocm) { 'rocm' } else { 'cuda' }
+    $versionKey = if ($isRocm) { 'hip_version' } else { 'cuda_version' }
+    $encoder = if ($isRocm) { 'hevc_amf' } else { 'hevc_nvenc' }
+    $evidence.encoders = @(Read-Encoders $Log)
     foreach ($line in $Log -split '\r?\n') {
         if ($line -notmatch '\[E2E\] (.+)$') { continue }
         $event = $Matches[1]
-        if ($event -match '^CUDA check: (\{.*\})$') {
-            $cuda = ConvertFrom-Json -InputObject $Matches[1]
-            if (!$cuda.PSObject.Properties['device'] -or !$cuda.PSObject.Properties['matmul_finite'] -or
-                $cuda.device -isnot [string] -or [string]::IsNullOrWhiteSpace($cuda.device) -or
-                $cuda.matmul_finite -isnot [bool]) { continue }
-            $Scenario.cuda_used = $cuda.matmul_finite
-            $evidence.cuda = [ordered]@{
-                device = Sanitize-Text $cuda.device
-                matmul_finite = $cuda.matmul_finite
+        if ($event -match '^(CUDA|ROCm) check: (\{.*\})$') {
+            if ($Matches[1] -ine $backend) { throw 'Unexpected compute backend.' }
+            $check = ConvertFrom-Json -InputObject $Matches[2]
+            if (!$check.PSObject.Properties['device'] -or !$check.PSObject.Properties['matmul_finite'] -or
+                !$check.PSObject.Properties[$versionKey] -or [string]::IsNullOrWhiteSpace($check.$versionKey) -or
+                $check.device -isnot [string] -or [string]::IsNullOrWhiteSpace($check.device) -or
+                $check.matmul_finite -isnot [bool]) { continue }
+            $Scenario["$($backend)_used"] = $check.matmul_finite
+            $evidence[$backend] = [ordered]@{
+                device = Sanitize-Text $check.device
+                matmul_finite = $check.matmul_finite
             }
-            foreach ($key in 'torch', 'cuda_version') {
-                if ($cuda.PSObject.Properties[$key]) {
-                    $evidence.cuda[$key] = Sanitize-Text $cuda.$key
+            foreach ($key in 'torch', $versionKey) {
+                if ($check.PSObject.Properties[$key]) {
+                    $evidence[$backend][$key] = Sanitize-Text $check.$key
                 }
             }
-            if ($cuda.PSObject.Properties['capability']) {
-                $evidence.cuda.capability = @($cuda.capability)
+            if (!$isRocm -and $check.PSObject.Properties['capability']) {
+                $evidence.cuda.capability = @($check.capability)
             }
         } elseif ($event -match '^Install OK in ([\d.]+)s, disk_bytes=(\d+)') {
             $evidence.install = [ordered]@{
@@ -209,10 +231,12 @@ function Read-LamaLog([string]$Log, $Scenario) {
     if ($evidence.exit_code -ne 0 -or $Log -match 'test result: FAILED') {
         $Scenario.status = 'failed'
         $Scenario.notes = 'Cargo test failed.'
-    } elseif ($Log -notmatch '(?m)^test m2_wave3_real_lama_(cuda|rocm)_vertical_e2e \.\.\. ok\s*$' -or
+    } elseif ($Log -match 'SKIP:|Skipping fixture tests:' -or
+        $Log -cnotmatch ('(?m)^test ' + [regex]::Escape($Scenario.id) + ' \.\.\. ok\r?$') -or
         $Log -notmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;') {
         $Scenario.notes = 'Expected one executed test.'
-    } elseif (!$Scenario.cuda_used -or !$evidence.Contains('install') -or
+    } elseif (!$Scenario["$($backend)_used"] -or $evidence.encoders.Count -ne 1 -or
+        $evidence.encoders[0] -cne $encoder -or !$evidence.Contains('install') -or
         !$evidence.Contains('preview') -or !$evidence.Contains('full_job') -or
         $overall -ne 'pass' -or !$evidence.Contains('uninstall') -or
         $evidence.uninstall.installed -or $evidence.uninstall.disk_bytes -ne 0) {
@@ -234,25 +258,26 @@ $environment = [ordered]@{
     gpu_vram_total_mb = $null
     gpu_driver = $null
     gpu_arch = $null
-    rocm_used = $false
     ffmpeg_version = Get-Version 'ffmpeg' '-version' 'ffmpeg version ([^\s]+)'
     rustc_version = Get-Version 'rustc' '--version' 'rustc ([^\s]+)'
     python_version = Get-Version $python '--version' 'Python ([^\s]+)'
 }
-$gpu = Invoke-Native 'nvidia-smi' '--query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits'
+$gpu = $null
+if (!$RunAmfSuite -and !$RunRealLamaRocm) {
+    $gpu = Invoke-Native 'nvidia-smi' '--query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits'
+}
 if ($null -ne $gpu -and $gpu.exit_code -eq 0 -and
     $gpu.text -match '(?m)^([^,\r\n]+),\s*(\d+),\s*([\d.]+)\s*$') {
     $environment.gpu_name = Sanitize-Text $Matches[1].Trim()
     $environment.gpu_vram_total_mb = [int]$Matches[2]
     $environment.gpu_driver = $Matches[3]
-} else {
+} elseif (!$RunNvencSuite -and !$RunRealLama) {
     $hipInfo = Invoke-Native 'hipInfo' ''
     if ($null -ne $hipInfo -and $hipInfo.exit_code -eq 0) {
         $blocks = $hipInfo.text -split '(?m)^-{10,}\s*$'
         foreach ($block in $blocks) {
             if ($block -match 'isIntegrated:\s*0' -and $block -match 'Name:\s*(.+)') {
                 $environment.gpu_name = Sanitize-Text $Matches[1].Trim()
-                $environment.rocm_used = $true
                 if ($block -match 'gcnArchName:\s*([^\s:]+)') { $environment.gpu_arch = $Matches[1].Trim() }
                 if ($block -match 'totalGlobalMem:\s*([\d.]+)\s*GB') {
                     $environment.gpu_vram_total_mb = [int][math]::Round([double]$Matches[1] * 1024)
@@ -275,6 +300,7 @@ $scenario = [ordered]@{
     engine_id = 'watermark-lama'
     model_version = 'big-lama.pt'
     cuda_used = $false
+    rocm_used = $false
     duration_sec = 0
     metrics = [ordered]@{}
     artifact_verification = $null
@@ -285,70 +311,34 @@ $scenario = [ordered]@{
 $rawLog = $null
 if ($DryRun) {
     $scenario.skip_reason = 'dry-run requested'
-} elseif ($RunAmfSuite) {
-    $scenario.id = 'amf_hardware'
-    $scenario.category = 'amf_hardware'
+} elseif ($RunNvencSuite -or $RunAmfSuite) {
+    $encoder = if ($RunAmfSuite) { 'amf' } else { 'nvenc' }
+    $tests = if ($RunAmfSuite) { $amfTests } else { $nvencTests }
+    $requiredEncoders = @("hevc_$encoder")
+    $childEnv = @{ HINOMO_ENCODER_BACKEND = $encoder; HINOMO_STRICT_TESTS = '1' }
+    if ($RunAmfSuite) {
+        $childEnv.HINOMO_STRICT_AMF = '1'
+        $requiredEncoders += 'h264_amf'
+    }
+    $scenario.id = "$($encoder)_hardware"
+    $scenario.category = $scenario.id
     $scenario.engine_id = $null
     $scenario.model_version = $null
     $scenario.skip_reason = $null
     $scenario.status = 'failed'
     $scenario.notes = 'Cargo could not be started or captured.'
-    $env:HINOMO_ENCODER_BACKEND = 'amf'
-    $env:HINOMO_STRICT_AMF = '1'
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $test = Invoke-Native 'cargo' 'test -p hinomo-media --locked --test ffmpeg_roundtrip -- --nocapture'
-    $scenario.duration_sec = [math]::Round($timer.Elapsed.TotalSeconds, 3)
-    if ($null -ne $test) {
-        $rawLog = $test.text
-        $scenario.evidence.exit_code = $test.exit_code
-        if ($test.exit_code -eq 0) {
-            $scenario.status = 'passed'
-            $scenario.notes = 'AMF (VCE) media roundtrip suite passed.'
-        } else {
-            $scenario.notes = 'AMF (VCE) media roundtrip suite failed.'
-        }
-    }
-} elseif ($RunRealLamaRocm) {
-    $scenario.id = 'm2_wave3_real_lama_rocm_vertical_e2e'
-    $scenario.skip_reason = $null
-    $scenario.status = 'inconclusive'
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $test = Invoke-Native 'cargo' 'test -p hinomo-desktop --locked --test m2_e2e_real_lama m2_wave3_real_lama_rocm_vertical_e2e -- --ignored --exact --nocapture'
-    $scenario.duration_sec = [math]::Round($timer.Elapsed.TotalSeconds, 3)
-    if ($null -eq $test) {
-        $scenario.status = 'failed'
-        $scenario.notes = 'Cargo could not be started or captured.'
-    } else {
-        $rawLog = $test.text
-        $scenario.evidence.exit_code = $test.exit_code
-        try {
-            Read-LamaLog $rawLog $scenario
-        } catch {
-            if ($test.exit_code -ne 0) { $scenario.status = 'failed' }
-            $scenario.notes = 'Invalid ROCm E2E log format.'
-        }
-    }
-} elseif ($RunNvencSuite) {
-    $scenario.id = 'nvenc_hardware'
-    $scenario.category = 'nvenc_hardware'
-    $scenario.engine_id = $null
-    $scenario.model_version = $null
-    $scenario.skip_reason = $null
-    $scenario.status = 'failed'
-    $scenario.notes = 'Cargo could not be started or captured.'
-    $scenario.evidence.expected_tests = $nvencTests
-    $env:HINOMO_STRICT_TESTS = '1'
+    $scenario.evidence.expected_tests = $tests
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $listing = Invoke-Native 'cargo' 'test --workspace --locked -- --list'
     $test = $null
     if ($null -ne $listing -and $listing.exit_code -eq 0) {
         $names = @([regex]::Matches($listing.text, '(?m)^(.+): test\r?$') |
             ForEach-Object { $_.Groups[1].Value })
-        $expected = @($names | Where-Object { $_ -cin $nvencTests })
-        if (Compare-Object $nvencTests $expected -CaseSensitive) {
-            $scenario.notes = 'NVENC test list does not match the workspace.'
+        $expected = @($names | Where-Object { $_ -cin $tests })
+        if (Compare-Object $tests $expected -CaseSensitive) {
+            $scenario.notes = "$encoder test list does not match the workspace."
         } else {
-            $test = Invoke-Native 'cargo' "test --workspace --locked --no-fail-fast -- --exact --show-output $($nvencTests -join ' ')"
+            $test = Invoke-Native 'cargo' "test --workspace --locked --no-fail-fast -- --exact --show-output --test-threads=2 $($tests -join ' ')" $childEnv
         }
     } else {
         $scenario.notes = 'Cannot enumerate Rust tests.'
@@ -360,23 +350,31 @@ if ($DryRun) {
         $passed = @([regex]::Matches($rawLog, '(?m)^test ([\w:]+) \.\.\. ok\r?$') |
             ForEach-Object { $_.Groups[1].Value })
         $scenario.evidence.passed_tests = $passed
+        $scenario.evidence.encoders = @(Read-Encoders $rawLog)
         $reported = $filtered = 0
         foreach ($result in [regex]::Matches($rawLog, '(?m)^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; (\d+) filtered out;')) {
             $reported += [int]$result.Groups[1].Value
             $filtered += [int]$result.Groups[2].Value
         }
-        $scenario.notes = "$($passed.Count)/$($expected.Count) NVENC tests passed. Listed $($names.Count), reported $reported, filtered $filtered."
+        $scenario.notes = "$($passed.Count)/$($expected.Count) $encoder tests passed. Listed $($names.Count), reported $reported, filtered $filtered."
         if ($test.exit_code -eq 0 -and $rawLog -notmatch 'SKIP:|Skipping fixture tests:' -and
+            !(Compare-Object $requiredEncoders $scenario.evidence.encoders -CaseSensitive) -and
             $reported -eq $expected.Count -and $passed.Count -eq $reported -and
             $reported + $filtered -eq $names.Count -and !(Compare-Object $expected $passed -CaseSensitive)) {
             $scenario.status = 'passed'
         }
     }
-} elseif ($RunRealLama) {
+} elseif ($RunRealLama -or $RunRealLamaRocm) {
+    if ($RunRealLamaRocm) {
+        $scenario.id = 'm2_wave3_real_lama_rocm_vertical_e2e'
+        $childEnv = @{ HINOMO_GPU_VENDOR = 'amd'; HINOMO_COMPUTE_BACKEND = 'rocm'; HINOMO_ENCODER_BACKEND = 'amf' }
+    } else {
+        $childEnv = @{ HINOMO_GPU_VENDOR = 'nvidia'; HINOMO_COMPUTE_BACKEND = 'cuda'; HINOMO_ENCODER_BACKEND = 'nvenc' }
+    }
     $scenario.skip_reason = $null
     $scenario.status = 'inconclusive'
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    $test = Invoke-Native 'cargo' 'test -p hinomo-desktop --locked --test m2_e2e_real_lama -- --ignored --nocapture'
+    $test = Invoke-Native 'cargo' "test -p hinomo-desktop --locked --test m2_e2e_real_lama -- --ignored --exact --show-output $($scenario.id)" $childEnv
     $scenario.duration_sec = [math]::Round($timer.Elapsed.TotalSeconds, 3)
     if ($null -eq $test) {
         $scenario.status = 'failed'
@@ -413,6 +411,7 @@ $markdown.Add("- Commit: $sha")
 $markdown.Add("- Scenario: $($scenario.id) / $($scenario.engine_id) / $($scenario.model_version)")
 $markdown.Add("- Status: **$($scenario.status)**")
 $markdown.Add("- CUDA used: $($scenario.cuda_used)")
+$markdown.Add("- ROCm used: $($scenario.rocm_used)")
 $markdown.Add("- Duration (s): $($scenario.duration_sec)")
 $markdown.Add("- Notes: $($scenario.notes)")
 if ($scenario.skip_reason) { $markdown.Add("- Skip reason: $($scenario.skip_reason)") }

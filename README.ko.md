@@ -51,6 +51,8 @@
 
 ## 무설치 ZIP 실행
 
+Windows Radeon 지원은 `exp/amd` 브랜치의 실험 기능입니다. 공식 v1.3.0 ZIP은 이 기능을 추가하기 전에 배포됐습니다. ROCm과 AMF를 사용하려면 이 브랜치의 빌드가 필요합니다. 실기기 검증에는 RX 6800 XT(gfx1030)를 사용했습니다. 다른 Radeon 아키텍처는 추가 검증이 필요합니다.
+
 Windows 11 x64, Microsoft Edge WebView2 Runtime, NVIDIA CUDA 또는 AMD ROCm을 지원하는 GPU와 호환 그래픽 드라이버가 필요합니다. 영상을 출력하려면 GPU와 FFmpeg 모두 해당 인코더(NVIDIA NVENC 또는 AMD AMF)를 지원해야 합니다.
 
 PATH에 `ffmpeg`와 `ffprobe`가 없어도 앱 실행 후 상단 안내 배너나 엔진 설정에서 **FFmpeg 자동 설치** 버튼으로 내려받아 체크섬을 검증한 뒤 바로 사용할 수 있습니다. 자동 설치 시 두 파일은 앱 데이터 폴더의 `<data_dir>/tools/ffmpeg/bin`에 저장됩니다. 수동으로 준비할 때는 `ffmpeg.exe`와 `ffprobe.exe`를 모두 해당 위치에 넣거나 두 파일이 있는 폴더를 `PATH`에 추가해 주세요.
@@ -250,6 +252,10 @@ Hinomo Studio/
 
 Radeon을 사용한다면 그래픽 드라이버를 먼저 설치하세요. 시스템에 ROCm SDK를 따로 설치할 필요는 없습니다. 앱의 엔진 설정에서 PyTorch 기반 엔진을 설치하면 해당 엔진의 `.venv`에 ROCm용 PyTorch와 필요한 라이브러리가 함께 설치됩니다. 처음 설치할 때는 인터넷 연결이 필요합니다.
 
+FFmpeg를 설치하거나 다시 찾으면 작업대에서 사용 가능한 코덱을 다시 확인합니다. CUDA와 ROCm 사이를 전환했다면 남은 단계에 필요한 엔진을 현재 GPU에 맞게 설치한 후 작업을 재개하세요. 완료된 단계의 체크포인트가 유효하면 그대로 재사용합니다.
+
+음성 인식 어댑터는 `auto`, `cuda`, `rocm`, `cpu`를 받습니다. 데스크톱 앱은 ROCm 환경에서 `rocm`을 선택합니다. Radeon에서 Kotoba-Whisper와 WhisperX는 기본적으로 CTranslate2 음성 인식을 CPU int8로 처리합니다. WhisperX의 PyTorch 시간 정렬은 ROCm GPU를 사용합니다.
+
 Hinomo는 `hipInfo`에서 외장 Radeon을 우선 선택합니다. 시스템에서 이 도구를 찾거나 실행할 수 없으면 Windows DXGI로 카드를 감지합니다. 모델명이 확인된 RX 6000·7000·9000 제품에는 해당 아키텍처의 ROCm 패키지를 설치하고, 아키텍처가 불확실하면 `device-all`을 사용합니다. Windows와 HIP의 GPU 번호는 다를 수 있어 설치된 엔진의 `hipInfo`로 실행 장치를 확인합니다. 이미 설정된 `HIP_VISIBLE_DEVICES`는 유지합니다.
 
 표의 최소 VRAM은 카드 용량 기준입니다. 외장 GPU의 Windows 메모리 사용량도 확인할 수 있으면 HIP와 Windows가 보고한 여유 공간 중 작은 값을 사용합니다. Radeon의 보고된 총량이 해당 정수 GiB 기준과 같거나 최대 256MiB 작으면, 실행 전 여유 공간 검사에서 시스템 예약분으로 최대 1/16(상한 1GiB)을 허용합니다. 예를 들어 16GiB급 Radeon에서 SeedVR2 7B는 15,360MiB 이상이 비어 있어야 합니다. 더 작은 용량 등급이나 별도로 요청한 더 높은 최소치에는 이 예외를 적용하지 않습니다. 해상도와 배치 크기에 따라 실행 중 메모리가 더 필요할 수 있습니다.
@@ -281,7 +287,7 @@ Hinomo는 `hipInfo`에서 외장 Radeon을 우선 선택합니다. 시스템에�
 
 [하드웨어 등급](crates/core/src/domain.rs)은 총 VRAM(MiB)에 따라 8,000 미만, 8,000–11,999, 12,000–15,999, 16,000–23,999, 24,000 이상의 다섯 구간으로 나뉩니다. 실행할 때는 사용 가능한 VRAM도 확인합니다.
 
-[프리셋 표](apps/desktop/src/lib/hardwarePresets.ts)는 총 VRAM과 시스템 RAM을 함께 고려합니다. 하드웨어 감지에 성공하면 위에서부터 처음으로 조건이 맞는 행을 적용합니다.
+[프리셋 표](apps/desktop/src/lib/hardwarePresets.ts)는 gfx1030을 포함한 모든 GPU에 총 VRAM, 시스템 RAM, 품질 목표를 동일하게 적용합니다. 하드웨어 감지에 성공하면 위에서부터 처음으로 조건이 맞는 행을 적용합니다.
 
 | 조건 | 빠름 | 균형 | 최고 품질 |
 |---|---|---|---|
@@ -323,11 +329,11 @@ cargo build -p hinomo-desktop --release --locked --features custom-protocol
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. 허용 목록에 있는 34개 파일과 SHA-256도 확인합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
+스크립트는 빌드 경로를 치환하고 실행 파일과 압축 해제본에서 로컬 계정명과 절대 경로를 검사합니다. ZIP에 실행 파일과 [관리 목록](scripts/portable-files.txt)의 파일이 정확히 들어 있는지 확인하고 SHA-256을 검증합니다. 배포 담당자가 `-SigningKeyPath`를 지정하면 ZIP과 체크섬 옆에 `update-manifest.json`과 `update-manifest.json.sig`를 생성하고 서명을 검증합니다. 개인키는 저장소와 배포 폴더 밖에 보관하세요.
 
 ## 검증 범위 및 플랫폼 지원
 
-자동화 검사는 Node 49건(`npm test`), Python SDK 32건(`test_*.py`), Windows Rust 318건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 295건을 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 22건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
+자동화 검사는 Node 49건, Python SDK 46건, Windows Rust 342건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 315건을 실행합니다. Python 테스트 중 3건은 PyTorch 또는 ROCm 환경이 추가로 필요합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사합니다. [GPU 검증](docs/GPU-VERIFICATION.md)에서는 CUDA 또는 ROCm을 선택해 NVENC 22건 또는 AMF 23건과 해당 환경의 LaMa 종단 간 테스트 1건을 실행합니다.
 
 런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개를 고지 목록과 대조합니다. 실제 검증 결과와 미확인 범위는 릴리스 노트에서 확인할 수 있습니다.
 

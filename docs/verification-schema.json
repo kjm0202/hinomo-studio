@@ -71,6 +71,10 @@
           ],
           "minLength": 1
         },
+        "gpu_arch": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
         "gpu_vram_total_mb": {
           "type": [
             "integer",
@@ -167,6 +171,7 @@
           "enum": [
             "mock_integration",
             "nvenc_hardware",
+            "amf_hardware",
             "real_gpu_e2e",
             "media_verify"
           ]
@@ -194,6 +199,10 @@
           "minLength": 1
         },
         "cuda_used": {
+          "type": "boolean"
+        },
+        "rocm_used": {
+          "description": "True only after a verified HIP operation on the selected device.",
           "type": "boolean"
         },
         "duration_sec": {
@@ -247,6 +256,9 @@
               },
               "cuda_used": {
                 "const": false
+              },
+              "rocm_used": {
+                "const": false
               }
             }
           },
@@ -282,6 +294,30 @@
         },
         {
           "if": {
+            "required": ["rocm_used"],
+            "properties": {
+              "rocm_used": { "const": true }
+            }
+          },
+          "then": {
+            "required": ["evidence"],
+            "properties": {
+              "cuda_used": { "const": false },
+              "evidence": {
+                "required": ["rocm"],
+                "properties": {
+                  "rocm": {
+                    "properties": {
+                      "matmul_finite": { "const": true }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
             "properties": {
               "category": {
                 "const": "real_gpu_e2e"
@@ -292,11 +328,13 @@
             }
           },
           "then": {
-            "properties": {
-              "cuda_used": {
-                "const": true
+            "oneOf": [
+              { "properties": { "cuda_used": { "const": true } } },
+              {
+                "required": ["rocm_used"],
+                "properties": { "rocm_used": { "const": true } }
               }
-            }
+            ]
           }
         }
       ]
@@ -463,6 +501,23 @@
         "passed_tests": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
+        },
+        "encoders": {
+          "description": "Encoder names from completed FFmpeg roundtrips.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "enum": ["hevc_amf", "h264_amf", "av1_amf", "hevc_nvenc", "h264_nvenc", "av1_nvenc"] }
+        },
+        "rocm": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["device", "hip_version", "matmul_finite"],
+          "properties": {
+            "device": { "type": "string", "pattern": "\\S" },
+            "hip_version": { "type": "string", "pattern": "\\S" },
+            "torch": { "type": "string", "minLength": 1 },
+            "matmul_finite": { "type": "boolean" }
+          }
         },
         "cuda": {
           "type": "object",

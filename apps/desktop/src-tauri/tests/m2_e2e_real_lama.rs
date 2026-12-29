@@ -17,6 +17,9 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+// Both tests configure process-wide cache paths when run directly with --ignored.
+static E2E_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const ROI: [f64; 4] = [0.72, 0.78, 0.22, 0.14];
 const CROP_PADDING: u32 = 64;
 
@@ -116,11 +119,9 @@ fn count_subdirs(dir: &Path) -> usize {
 #[tokio::test]
 #[ignore = "real RTX GPU + network download E2E test for M2 Wave 3"]
 async fn m2_wave3_real_lama_cuda_vertical_e2e() {
-    let temp_root = std::env::temp_dir().join("hinomo-m2-e2e");
-    if temp_root.exists() {
-        fs::remove_dir_all(&temp_root).unwrap();
-    }
-    fs::create_dir_all(&temp_root).unwrap();
+    let _env = E2E_ENV.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let temp_root = temp.path().to_owned();
 
     let data_dir = temp_root.join("data");
     let torch_cache = temp_root.join("torch-cache");
@@ -145,6 +146,15 @@ async fn m2_wave3_real_lama_cuda_vertical_e2e() {
     );
 
     let runtime = AppRuntime::initialize_default().expect("AppRuntime::initialize_default");
+
+    assert!(matches!(
+        runtime.compute_backend(),
+        hinomo_runtime::installer::ComputeBackend::Cuda
+    ));
+    assert_eq!(
+        runtime.encoder_backend(),
+        hinomo_media::VideoEncoderBackend::Nvenc
+    );
 
     // Step 1: Real EngineInstaller::install via GithubUvProvider
     let install_start = Instant::now();
@@ -186,11 +196,13 @@ async fn m2_wave3_real_lama_cuda_vertical_e2e() {
         &resolved_cmd.program,
         r#"
 import json, torch
-assert torch.cuda.is_available(), "CUDA not available"
+assert torch.cuda.is_available() and torch.version.cuda, "CUDA not available"
+assert not getattr(torch.version, "hip", None), "expected a CUDA build"
 cap = torch.cuda.get_device_capability(0)
 x = torch.randn((256, 256), device="cuda")
 y = torch.matmul(x, x)
 torch.cuda.synchronize()
+assert torch.isfinite(y).all().item(), "non-finite GPU matmul"
 print(json.dumps({
     "torch": torch.__version__,
     "cuda_version": torch.version.cuda,
@@ -423,6 +435,10 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
         &[src_mid.to_str().unwrap(), out_mid.to_str().unwrap()],
     );
     println!("[E2E] Final MP4 ROI metrics: {final_roi_metrics}");
+    println!(
+        "[GPU] Verified encoder: {}",
+        NvencCodec::Hevc.encoder_for(runtime.encoder_backend())
+    );
 
     // Verify intermediate FFV1 checkpoint workspace was cleaned up
     assert_eq!(count_subdirs(&data_dir.join("work")), 0);
@@ -452,8 +468,7 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
     drop(runtime);
     drop(installer);
 
-    // Step 6: Clean up %TEMP%\hinomo-m2-e2e completely
-    fs::remove_dir_all(&temp_root).expect("failed to remove temp_root");
+    temp.close().expect("failed to remove temp_root");
     assert!(!temp_root.exists());
     println!(
         "[E2E] Cleaned up {:?}: exists={}",
@@ -465,6 +480,7 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
 #[tokio::test]
 #[ignore = "real AMD RX GPU + ROCm + AMD VCE E2E test"]
 async fn m2_wave3_real_lama_rocm_vertical_e2e() {
+    let _env = E2E_ENV.lock().await;
     use hinomo_runtime::installer::ComputeBackend;
     use hinomo_runtime::supervisor::{GpuMonitor, GpuVendor, RocmGpuMonitor};
 
@@ -479,11 +495,8 @@ async fn m2_wave3_real_lama_rocm_vertical_e2e() {
         gpu.name, gpu.arch, gpu.hip_device_index, gpu.total_vram_mb, gpu.available_vram_mb
     );
 
-    let temp_root = std::env::temp_dir().join("hinomo-m2-rocm-e2e");
-    if temp_root.exists() {
-        fs::remove_dir_all(&temp_root).unwrap();
-    }
-    fs::create_dir_all(&temp_root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let temp_root = temp.path().to_owned();
 
     let data_dir = temp_root.join("data");
     let torch_cache = temp_root.join("torch-cache");
@@ -555,9 +568,10 @@ assert hip_ver, f"Expected ROCm build, got hip={hip_ver}"
 x = torch.randn((256, 256), device="cuda")
 y = torch.matmul(x, x)
 torch.cuda.synchronize()
+assert torch.isfinite(y).all().item(), "non-finite GPU matmul"
 print(json.dumps({
     "torch": torch.__version__,
-    "cuda_version": hip_ver,
+    "hip_version": hip_ver,
     "device": torch.cuda.get_device_name(0),
     "matmul_finite": bool(torch.isfinite(y).all().item()),
 }))
@@ -574,7 +588,7 @@ print(json.dumps({
     let rocm_info = String::from_utf8_lossy(&rocm_check_out.stdout)
         .trim()
         .to_string();
-    println!("[E2E] CUDA check: {rocm_info}");
+    println!("[E2E] ROCm check: {rocm_info}");
 
     // Step 2: Generate 1280x720 30fps 4s watermarked video + 48kHz stereo AAC
     let input_path = temp_root.join("input.mp4");
@@ -654,7 +668,10 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
     );
 
     // Step 4: Full Job (ClipRange 500..3500ms, dry_run_inpaint=false, AMD VCE hevc_amf + AAC passthrough)
-    let free_before_job = monitor.available_vram_mb().await.unwrap_or(0);
+    let free_before_job = monitor
+        .available_vram_mb()
+        .await
+        .expect("initial free VRAM");
     let used_before_job = gpu.total_vram_mb.saturating_sub(free_before_job);
 
     let (done_tx, mut done_rx) = mpsc::unbounded_channel();
@@ -684,18 +701,28 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
         )
         .expect("submit_job failed");
 
-    let mut terminal_event = None;
-    while let Some(event) = done_rx.recv().await {
-        if event.state != "running" {
-            terminal_event = Some(event);
-            break;
+    let mut min_free = free_before_job;
+    let mut sample = tokio::time::interval(Duration::from_millis(500));
+    sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let terminal = loop {
+        tokio::select! {
+            event = done_rx.recv() => {
+                let event = event.expect("missing terminal job event");
+                if event.state != "running" {
+                    break event;
+                }
+            }
+            _ = sample.tick() => {
+                if let Ok(free) = monitor.available_vram_mb().await {
+                    min_free = min_free.min(free);
+                }
+            }
         }
-    }
+    };
     let job_secs = job_start.elapsed().as_secs_f64();
-    let free_after_job = monitor.available_vram_mb().await.unwrap_or(0);
+    let free_after_job = monitor.available_vram_mb().await.expect("final free VRAM");
     let used_after_job = gpu.total_vram_mb.saturating_sub(free_after_job);
-
-    let terminal = terminal_event.expect("missing terminal job event");
+    min_free = min_free.min(free_after_job);
     assert_eq!(
         terminal.state, "completed",
         "job did not complete: {:?}",
@@ -710,10 +737,10 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
         job_secs,
         fps,
         used_before_job,
-        used_before_job.max(used_after_job),
+        gpu.total_vram_mb.saturating_sub(min_free),
         used_after_job,
         free_before_job,
-        free_before_job.min(free_after_job),
+        min_free,
         free_after_job
     );
 
@@ -755,6 +782,10 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
         &[src_mid.to_str().unwrap(), out_mid.to_str().unwrap()],
     );
     println!("[E2E] Final MP4 ROI metrics: {final_roi_metrics}");
+    println!(
+        "[GPU] Verified encoder: {}",
+        NvencCodec::Hevc.encoder_for(runtime.encoder_backend())
+    );
 
     assert_eq!(count_subdirs(&data_dir.join("work")), 0);
     runtime
@@ -770,6 +801,6 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
 
     drop(runtime);
     drop(installer);
-    fs::remove_dir_all(&temp_root).expect("failed to remove temp_root");
+    temp.close().expect("failed to remove temp_root");
     assert!(!temp_root.exists());
 }

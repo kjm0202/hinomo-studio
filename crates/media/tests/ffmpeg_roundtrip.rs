@@ -131,6 +131,10 @@ fn ffv1_checkpoint_and_nvenc_output_preserve_the_audio_packets() {
         .unwrap();
     let output_info = tools.verify_artifact(&output, &expected("hevc")).unwrap();
     assert_eq!(checkpoint_info.frame_rate, output_info.frame_rate);
+    println!(
+        "[GPU] Verified encoder: {}",
+        NvencCodec::Hevc.encoder_for(backend)
+    );
     assert_eq!(audio_hash(&checkpoint), source_audio);
     assert_eq!(audio_hash(&output), source_audio);
     assert_eq!(fs::read(&source).unwrap(), original);
@@ -414,6 +418,10 @@ fn h264_amf_and_hevc_amf_hardware_encode_roundtrip() {
             )
             .unwrap();
         assert_eq!(info.video_codec, expected_name);
+        println!(
+            "[GPU] Verified encoder: {}",
+            codec.encoder_for(VideoEncoderBackend::Amf)
+        );
         assert_eq!(audio_hash(&output), source_audio);
     }
 

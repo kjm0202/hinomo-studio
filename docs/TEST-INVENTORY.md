@@ -1,29 +1,29 @@
 # Hinomo Studio 테스트 인벤토리
 
-v1.3.0 포터블 설치 폴더 이동 보호 수정본(기준 `548cd6e`)의 Windows Rust 테스트는 318건이다. 엄격 모드에서 GPU 없는 필터로 295건, 별도 NVENC 실행으로 22건을 확인한다. 필터 없는 `cargo test --workspace --locked`는 두 계층을 함께 실행하고 실모델 1건을 무시한다.
+`exp/amd`의 Windows Rust 테스트는 342건이다. 기본 `cargo test --workspace --locked`는 338건을 선택하고 4건을 무시한다. 하드웨어가 없는 환경에서는 아래 CI 필터를 사용한다.
 
-| 대상 | GPU 없는 CI 필수 | NVENC 하드웨어 | 실 CUDA 모델 | 합계 |
-| --- | ---: | ---: | ---: | ---: |
-| `crates/core` | 26 | 0 | 0 | 26 |
-| `crates/media` | 16 | 3 | 0 | 19 |
-| `crates/runtime` | 200 | 8 | 0 | 208 |
-| `apps/desktop/src-tauri` | 53 | 11 | 1 | 65 |
-| 합계 | 295 | 22 | 1 | 318 |
+| 대상 | GPU 없는 CI 필수 | NVENC·AMF 공통 | AMF 전용 | 명시적 실행 필요 | 합계 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `crates/core` | 26 | 0 | 0 | 0 | 26 |
+| `crates/media` | 17 | 3 | 1 | 0 | 21 |
+| `crates/runtime` | 217 | 8 | 0 | 2 | 227 |
+| `apps/desktop/src-tauri` | 55 | 11 | 0 | 2 | 68 |
+| 합계 | 315 | 22 | 1 | 4 | 342 |
 
 ## CI 실행 계약
 
-1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 49건(TypeScript 44, MJS 5), Python SDK 32건, mock 독립 실행 8개 시나리오, 라이선스 목록과 합성 자료 생성을 검사한다. Rust에는 M1 24건, 수명주기 회귀 4건, IPC 계약 8건, 엔진 스모크 10개 파일 58건, 미디어 단위·계약·통합 16건이 포함된다.
-2. [GPU 하네스](../scripts/run-gpu-verification.ps1)의 `-ListNvencTests`가 반환하는 전체 이름만 `--exact --skip`으로 제외한다. CI 요약의 `Deferred (NVENC hardware required)`에 각 이름을 표시한다. `verify-real-gpu`는 같은 목록을 `-RunNvencSuite`로 실행한다. 모델 대역을 쓰더라도 최종 인코딩과 일부 중간 체크포인트는 실제 NVENC를 사용한다.
-3. `workflow_dispatch`에서 `run_gpu_e2e=true`를 선택하면 위 하드웨어 검사에 이어 `-RunRealLama`가 유일한 `#[ignore]` 테스트를 실행한다. [GPU 검증 절차](GPU-VERIFICATION.md)에 따라 두 보고서를 구분한다.
+1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 49건, Python SDK 46건, mock 독립 실행 8개 시나리오, 라이선스 목록, GPU 보고서 형식과 합성 자료 생성을 검사한다. Python 테스트 중 2건은 PyTorch, 1건은 ROCm과 로컬 ProPainterX 소스·가중치가 있어야 실행된다.
+2. [GPU 검증 스크립트](../scripts/run-gpu-verification.ps1)의 `-ListNvencTests`와 `-ListAmfTests`가 반환하는 전체 이름의 합집합을 `--exact --skip`으로 제외한다. `#[ignore]` 4건은 필터에 넣지 않고 실제 무시된 이름을 확인한다.
+3. `workflow_dispatch`에서 `run_gpu_e2e=true`와 러너에 맞는 `gpu_backend`를 선택한다. `cuda`는 `-RunNvencSuite`와 `-RunRealLama`, `rocm`은 `-RunAmfSuite`와 `-RunRealLamaRocm`을 실행한다. [GPU 검증 절차](GPU-VERIFICATION.md)에 따라 인코딩과 추론 결과를 따로 기록한다.
 
-### NVENC 전용 22건의 위치
+### 하드웨어 인코딩 테스트 23건의 위치
 
 | 대상 | 건수 | 목록에서 식별하는 범위 |
 | --- | ---: | --- |
 | 데스크톱 `lib.rs` | 1 | 비동기 런타임 외부 스레드의 M1 제출·취소·완료 |
 | 데스크톱 `runtime/tests.rs` | 9 | 진행 이벤트, 다단계 순서, 재개 2건, 하드웨어 기본값, 재시작 코덱, 작업 순서, M3b 자막 병합, M4 제출 |
 | `ipc_contract_characterization` | 1 | 프라이빗 완료·취소 원본. 별도 Windows 소프트웨어 HEVC 검사도 같은 단언을 실행한다. |
-| `ffmpeg_roundtrip` | 3 | 오디오 패킷, 구간 추출, 소프트 자막 병합 모두 최종 HEVC 인코딩 포함 |
+| `ffmpeg_roundtrip` | 4 | AMF 전용 H.264·HEVC 왕복 1건과 공통 3건. 오디오 패킷, 구간 추출, 소프트 자막 병합 모두 최종 HEVC 인코딩 포함 |
 | `m2_pipeline_integration` | 1 | FFV1에서 최종 영상으로 변환. 미리보기 2건은 CI 필수 |
 | `m3a_multistage_integration` | 5 | 전체 |
 | `m3b_subtitle_translation_integration` | 1 | 병렬 번역·이중 SRT·소프트 자막 병합. 나머지 5건은 CI 필수 |
@@ -31,16 +31,18 @@ v1.3.0 포터블 설치 폴더 이동 보호 수정본(기준 `548cd6e`)의 Wind
 
 ### 의존성과 누락 감지
 
-- Python 3.12에 `av`, `opencv-python-headless`, `numpy`, `pillow`(`PIL`)를 설치하고 `HINOMO_PYTHON`을 해당 실행 파일로 설정한다. PATH에 Python, FFmpeg, FFprobe가 필요하다. CI에서 실행 파일과 import를 확인한다. 데스크톱의 FFmpeg·LaMa 의존성 검사와 생성 영상 검사는 `HINOMO_STRICT_TESTS`가 `1` 또는 대소문자를 구분하지 않는 `true`일 때 누락된 의존성을 실패로 처리한다. 모델 누락 검사용 `kukkiri`는 없어야 하고 `HINOMO_PROPAINTERX_DIR`은 설정하지 않는다.
-- [공통 의존성 검사](../crates/runtime/tests/video_dependencies/mod.rs)로 M2·M3a·M4 9건과 영상 스모크 30건을 보호한다. [왕복 검사](../crates/media/tests/ffmpeg_roundtrip.rs) 3건과 [생성 영상 검사](../crates/media/tests/artifact_verification.rs) 8건도 엄격 모드에서는 도구 누락 시 실패한다. CI는 `cargo test --workspace --locked -- --list`의 전체 목록에 실 LaMa가 정확히 1건 있는지 확인하고 NVENC와 실 LaMa를 제외한 이름과 실행 수를 대조한다. 전체 건수는 통과·실패·무시·이관 건수의 합과 일치해야 한다. NVENC 하네스도 목록에 있는 대상과 실제 통과 이름, 집계 수, 필터 수를 대조한다. 누락, 건너뛰기 메시지 또는 Cargo 오류가 있으면 실패한다.
-- [original_archives](../crates/runtime/src/installer.rs#L1662)는 `HINOMO_TEST_ARCHIVES`가 없으면 본문을 실행하지 않는다. CI에서 [고정 버전 소스](../crates/runtime/src/installer/sources.rs)의 ZIP 2개(`<revision>.zip`)와 [가중치 목록](../engines/sdk/upscale_weights.json)의 ProPainter 파일 3개를 임시 폴더에 받아 이 변수를 지정한다. 로컬 재현에도 동일한 원본 자료가 필요하다. 이 검사는 설치 자료의 무결성을 확인하며 모델 추론을 실행하지 않는다.
+- Python 3.12에 `av`, `opencv-python-headless`, `numpy`, `pillow`(`PIL`), `jsonschema`를 설치하고 `HINOMO_PYTHON`을 해당 실행 파일로 설정한다. PATH에 Python, FFmpeg, FFprobe가 필요하다. CI에서 실행 파일과 import를 확인한다. 데스크톱의 FFmpeg·LaMa 의존성 검사와 생성 영상 검사는 `HINOMO_STRICT_TESTS`가 `1` 또는 대소문자를 구분하지 않는 `true`일 때 누락된 의존성을 실패로 처리한다. 모델 누락 검사용 `kukkiri`는 없어야 하고 `HINOMO_PROPAINTERX_DIR`은 설정하지 않는다.
+- [공통 의존성 검사](../crates/runtime/tests/video_dependencies/mod.rs), [왕복 검사](../crates/media/tests/ffmpeg_roundtrip.rs)와 [생성 영상 검사](../crates/media/tests/artifact_verification.rs)는 엄격 모드에서 도구 누락 시 실패한다. CI는 `cargo test --workspace --locked -- --list`의 전체 이름과 통과·무시·이관 목록을 대조한다. 하드웨어 검증에서는 인코더별로 통과 이름, 집계, 필터 수와 실제 출력 인코더를 확인한다. 누락, 건너뛰기 메시지 또는 Cargo 오류가 있으면 실패한다.
+- [original_archives](../crates/runtime/src/installer.rs#L2096)는 `HINOMO_TEST_ARCHIVES`가 없으면 본문을 실행하지 않는다. CI에서 [고정 버전 소스](../crates/runtime/src/installer/sources.rs)의 ZIP 2개(`<revision>.zip`)와 [가중치 목록](../engines/sdk/upscale_weights.json)의 ProPainter 파일 3개를 임시 폴더에 받아 이 변수를 지정한다. 로컬 재현에도 동일한 원본 자료가 필요하다. 이 검사는 설치 자료의 무결성을 확인하며 모델 추론을 실행하지 않는다.
 - [생성기](../scripts/generate-test-fixtures.py)는 기본 영상 10개와 `manifest.json`을 만든다. 4K와 장시간 영상은 선택 사항이다. 선택된 영상이나 `manifest.json`이 이미 있으면 파일을 쓰기 전에 충돌 목록을 출력하고 종료한다. 해당 파일들을 교체할 때만 `--force`를 지정한다. `artifact_verification`은 그중 8종을 별도로 생성해 [verify.rs](../crates/media/src/verify.rs)의 디코딩, 스트림, 동기화, 검은 화면, 자막 및 도구 오류 처리를 확인한다. 추가 6건은 FFmpeg로 짧은 검정 영상, 저프레임률, 단속적 검정, 공백으로 나뉜 SRT, MP4 내장 자막, A/V 종료 시각 편차를 검사한다. 이 6건은 Python 없이 실행할 수 있다. 생성기를 호출하는 2건은 `HINOMO_PYTHON`을 우선 사용하며, 그중 1건은 충돌 시 기존 영상과 manifest의 SHA-256 보존과 강제 재생성을 확인한다.
 - 로컬에서 CI와 같은 필터를 실행하려면 저장소 루트에서 다음 명령을 사용한다.
 
 ```powershell
 $env:HINOMO_STRICT_TESTS = '1'
 $nvenc = @(& ./scripts/run-gpu-verification.ps1 -ListNvencTests)
-$skip = foreach ($name in $nvenc) { '--skip'; $name }
+$amf = @(& ./scripts/run-gpu-verification.ps1 -ListAmfTests)
+$hardware = @(($nvenc + $amf) | Sort-Object -Unique)
+$skip = foreach ($name in $hardware) { '--skip'; $name }
 cargo test --workspace --locked -- --exact --show-output @skip
 ```
 
@@ -51,7 +53,7 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | `mock_engine.py` | M1의 프로세스·IPC·재시도·취소, M2의 활성 작업 대기, M4의 메모리 한계와 재시도 정책에 사용한다. 독립 실행은 `success`, `noise_and_flood`, `oom_once`, `crash`, `stale_attempt`, `bad_artifact`, `slow_stage`, 협력 취소를 확인한다. `hang_cancel`은 Rust에서 검사한다. |
 | `dry_run_inpaint`, `dry_run_restore`, `dry_run_upscale`, `dry_run_stt` | Python 어댑터에서 합성 입력과 대체 결과로 영상·자막·진행률·취소·재개를 검증한다. M2는 LaMa, M3a는 LaMa·Kukkiri·TSPAN, M3b는 Kotoba와 번역 대역, M4는 DiffuEraser·Kukkiri LTX·SeedVR2를 사용한다. |
 | SDK unittest | 탐지 데이터는 `dry_run`과 대역을 사용한다. 다운로드는 가짜 응답을 쓰고 ProPainterX 합성은 `run_cli`를 대체한 뒤 OpenCV로 검사한다. `dry_run=false`인 모델 누락·오프라인 검사도 오류 경로에서 끝난다. |
-| 실 GPU E2E | [m2_wave3_real_lama_cuda_vertical_e2e](../apps/desktop/src-tauri/tests/m2_e2e_real_lama.rs#L118)는 유일한 `#[ignore]`다. RTX, CUDA, 네트워크, 실제 LaMa 설치·가중치·추론을 요구한다. `workflow_dispatch`에서 `run_gpu_e2e=true`인 경우에만 GPU 러너에서 실행한다. |
+| 실 GPU E2E | [LaMa CUDA·ROCm](../apps/desktop/src-tauri/tests/m2_e2e_real_lama.rs) 각 1건은 실제 설치·가중치·추론과 네트워크가 필요하다. [DXGI](../crates/runtime/src/supervisor/radeon_windows.rs) 1건과 [ProPainterX](../crates/runtime/tests/watermark_propainterx_smoke.rs) 1건은 지원 장치에서 별도로 실행한다. |
 
 ## 테스트별 분류
 
@@ -61,36 +63,36 @@ cargo test --workspace --locked -- --exact --show-output @skip
 
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
-| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L726) | 통합 | 1 | `m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread` |
-| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L897) | 계약 | 1 | `pending_and_failed_startup_reject_runtime_commands` |
+| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L731) | 통합 | 1 | `m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread` |
+| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L902) | 계약 | 1 | `pending_and_failed_startup_reject_runtime_commands` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L321) | 단위 | 1 | `completion_and_cancellation_commit_once` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L390) | 단위 | 1 | `list_active_restores_running_and_cancelling_snapshots` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L364) | 단위 | 1 | `preview_reserves_all_engines_and_gpu` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L344) | 단위 | 1 | `revisions_advance_and_cancellation_rejects_late_progress` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1907) | 통합 | 1 | `cancel_during_first_preview_frame_stops_further_extractions` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1909) | 통합 | 1 | `cancel_during_first_preview_frame_stops_further_extractions` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L59) | 단위 | 1 | `data_override_wins_over_portable_file` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L71) | 단위 | 1 | `portable_file_selects_data_beside_exe` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L82) | 단위 | 1 | `missing_or_directory_marker_uses_default_data_dir` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L99) | 단위 | 1 | `finds_engines_beside_exe` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2030) | 단위 | 1 | `detect_hardware_tier_returns_presets_and_safe_fallback` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4115) | 단위 | 1 | `m4_detect_hardware_tier_returns_all_nine_video_engine_presets` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2141) | 단위 | 1 | `detect_hardware_tier_returns_presets_and_safe_fallback` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4255) | 단위 | 1 | `m4_detect_hardware_tier_returns_all_nine_video_engine_presets` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L120) | 계약 | 1 | `lists_thirteen_engines_and_registers_byob_sdk` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L604) | 계약 | 1 | `private_startup_removes_unverifiable_prepared_and_changed_sources` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L634) | 계약 | 1 | `private_rejects_missing_codec_and_blocks_unfinished_compound_parts` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L941) | 계약 | 1 | `private_recovery_is_anonymous_owned_exclusive_and_discardable` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1402) | 계약 | 1 | `private_approval_is_origin_bound_and_consumed_once` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1458) | 계약 | 1 | `power_checks_current_queue_success_and_global_activity` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1491) | 계약 | 1 | `countdown_delivery_failure_releases_reservation_without_executing` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1539) | 계약 | 1 | `power_guard_and_countdown_events` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1612) | 계약 | 1 | `propainter_auto_requires_targets_or_manual_mask` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1654) | 계약 | 1 | `audit_major_ocr_requires_explicit_text_targets` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1685) | 계약 | 1 | `audit_major_preview_and_job_share_tier_params` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1748) | 계약 | 1 | `saved_models_apply_to_preview_and_job_without_changing_the_command` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1800) | 계약 | 1 | `new_stage_params_and_checkpoint_defaults` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3269) | 계약 | 1 | `m3b_translation_profile_and_keyring_secret_isolation_crud` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3389) | 계약 | 1 | `m3b_term_dictionary_crud` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3767) | 계약 | 1 | `m3b_major2_and_minor1_cow_keyring_swap_rollback_and_origin_guard` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4162) | 계약 | 1 | `m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1404) | 계약 | 1 | `private_approval_is_origin_bound_and_consumed_once` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1460) | 계약 | 1 | `power_checks_current_queue_success_and_global_activity` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1493) | 계약 | 1 | `countdown_delivery_failure_releases_reservation_without_executing` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1541) | 계약 | 1 | `power_guard_and_countdown_events` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1614) | 계약 | 1 | `propainter_auto_requires_targets_or_manual_mask` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1656) | 계약 | 1 | `audit_major_ocr_requires_explicit_text_targets` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1687) | 계약 | 1 | `audit_major_preview_and_job_share_tier_params` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1750) | 계약 | 1 | `saved_models_apply_to_preview_and_job_without_changing_the_command` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1802) | 계약 | 1 | `new_stage_params_and_checkpoint_defaults` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3409) | 계약 | 1 | `m3b_translation_profile_and_keyring_secret_isolation_crud` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3529) | 계약 | 1 | `m3b_term_dictionary_crud` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3907) | 계약 | 1 | `m3b_major2_and_minor1_cow_keyring_swap_rollback_and_origin_guard` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4302) | 계약 | 1 | `m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L171) | 통합 | 1 | `probe_and_frame_extraction_return_png_data_url_without_disk_cache` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L287) | 통합 | 1 | `major_1_cancel_job_terminates_engine_and_reports_cancelled_with_zero_outputs` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L378) | 통합 | 1 | `major_3_progress_events_drain_before_terminal_state_and_never_revert` |
@@ -100,22 +102,24 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L879) | 통합 | 1 | `private_startup_without_ffprobe_preserves_merged_video` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L997) | 통합 | 1 | `private_new_job_keeps_original_metadata_on_encoder_failure` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1006) | 통합 | 1 | `private_compound_retry_preserves_contract_and_uses_original_folder` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1224) | 통합 | 1 | `private_resume_forwards_checkpoint_and_cleans_after_publication` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1230) | 통합 | 1 | `private_missing_audio_retains_restored_video_for_encode_only_retry` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1860) | 통합 | 1 | `preview_and_supervisor_use_updated_tools_without_path` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1963) | 통합 | 1 | `preview_applies_clip_once_and_runs_both_stages` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2082) | 통합 | 1 | `multistage_submit_job_runs_default_and_custom_stage_orders` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2290) | 통합 | 1 | `resume_job_skips_completed_stage_one_and_drains_progress` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2294) | 통합 | 1 | `resume_reuses_nvenc_checkpoint` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2569) | 통합 | 1 | `major_1_app_runtime_concurrent_double_resume_prevents_state_corruption_and_keeps_cancel_working` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2764) | 통합 | 1 | `minor_1_hardware_tier_presets_apply_when_stage_params_omitted` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2890) | 통합 | 1 | `minor_2_restart_resume_preserves_original_nvenc_codec` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3069) | 통합 | 1 | `minor_4_list_jobs_preserves_deterministic_newest_first_order` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3423) | 통합 | 1 | `m3b_submit_job_video_stt_dual_translation_soft_mux_and_untranslated_warning` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3617) | 통합 | 1 | `m3b_submit_job_private_mode_blocks_remote_without_approval` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3938) | 통합 | 1 | `m3b_major1_app_runtime_resume_rejects_video_plus_subtitle_job_and_preserves_checkpoint` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4350) | 통합 | 1 | `m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4485) | 계약 | 1 | `update_reservation_excludes_work_and_power` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1225) | 통합 | 1 | `private_resume_forwards_checkpoint_and_cleans_after_publication` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1231) | 통합 | 1 | `private_missing_audio_retains_restored_video_for_encode_only_retry` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1862) | 통합 | 1 | `preview_and_supervisor_use_updated_tools_without_path` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1965) | 통합 | 1 | `preview_applies_clip_once_and_runs_both_stages` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2193) | 통합 | 1 | `multistage_submit_job_runs_default_and_custom_stage_orders` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2401) | 통합 | 1 | `resume_job_skips_completed_stage_one_and_drains_progress` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2405) | 통합 | 1 | `resume_reuses_nvenc_checkpoint` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2680) | 통합 | 1 | `major_1_app_runtime_concurrent_double_resume_prevents_state_corruption_and_keeps_cancel_working` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2875) | 통합 | 1 | `minor_1_hardware_tier_presets_apply_when_stage_params_omitted` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3001) | 통합 | 1 | `minor_2_restart_resume_preserves_original_nvenc_codec` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3209) | 통합 | 1 | `minor_4_list_jobs_preserves_deterministic_newest_first_order` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3563) | 통합 | 1 | `m3b_submit_job_video_stt_dual_translation_soft_mux_and_untranslated_warning` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3757) | 통합 | 1 | `m3b_submit_job_private_mode_blocks_remote_without_approval` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4078) | 통합 | 1 | `m3b_major1_app_runtime_resume_rejects_video_plus_subtitle_job_and_preserves_checkpoint` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4490) | 통합 | 1 | `m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4625) | 계약 | 1 | `update_reservation_excludes_work_and_power` |
+| [tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2032) | 통합 | 1 | `startup_has_one_deadline_even_if_the_driver_never_answers` |
+| [tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2055) | 통합 | 1 | `late_device_and_replaced_ffmpeg_refresh_the_job_backends` |
 
 ### `apps/desktop/src-tauri/tests/`
 
@@ -125,12 +129,13 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [ipc_contract_characterization.rs](../apps/desktop/src-tauri/tests/ipc_contract_characterization.rs#L122) | 계약 | 1 | `legacy_install_upgrades_to_v2_and_survives_failed_source_refresh` |
 | [ipc_contract_characterization.rs](../apps/desktop/src-tauri/tests/ipc_contract_characterization.rs#L242) | 계약 | 1 | `recovery_lists_only_anonymous_progress_and_discards_only_the_session` |
 | [ipc_contract_characterization.rs](../apps/desktop/src-tauri/tests/ipc_contract_characterization.rs#L297) | 계약 | 1 | `private_ipc_contract_with_software_hevc` |
-| [ipc_contract_characterization.rs](../apps/desktop/src-tauri/tests/ipc_contract_characterization.rs#L291) | NVENC | 1 | `private_completion_and_cancellation_keep_summary_events_and_storage_anonymous` |
+| [ipc_contract_characterization.rs](../apps/desktop/src-tauri/tests/ipc_contract_characterization.rs#L291) | NVENC·AMF | 1 | `private_completion_and_cancellation_keep_summary_events_and_storage_anonymous` |
 | [ipc_contract_characterization.rs](../apps/desktop/src-tauri/tests/ipc_contract_characterization.rs#L426) | 통합 | 1 | `preview_forwards_download_and_cancels_the_entire_tree` |
 | [ipc_contract_characterization.rs](../apps/desktop/src-tauri/tests/ipc_contract_characterization.rs#L530) | 통합 | 1 | `active_install_blocks_clear_and_cancels_before_provisioning` |
 | [ipc_contract_characterization.rs](../apps/desktop/src-tauri/tests/ipc_contract_characterization.rs#L559) | 통합 | 1 | `clear_removes_only_managed_weights_and_reports_bytes` |
 | [ipc_contract_characterization.rs](../apps/desktop/src-tauri/tests/ipc_contract_characterization.rs#L595) | 통합 | 1 | `open_folder_rejects_unknown_missing_and_injected_targets` |
-| [m2_e2e_real_lama.rs](../apps/desktop/src-tauri/tests/m2_e2e_real_lama.rs#L118) | 실 GPU E2E | 1 | `m2_wave3_real_lama_cuda_vertical_e2e` |
+| [m2_e2e_real_lama.rs](../apps/desktop/src-tauri/tests/m2_e2e_real_lama.rs#L121) | 실 GPU E2E | 1 | `m2_wave3_real_lama_cuda_vertical_e2e` |
+| [m2_e2e_real_lama.rs](../apps/desktop/src-tauri/tests/m2_e2e_real_lama.rs#L482) | 실 GPU E2E | 1 | `m2_wave3_real_lama_rocm_vertical_e2e` |
 
 ### `apps/desktop/src/lib/__tests__/`
 
@@ -160,26 +165,26 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L39) | 단위 | 1 | `Timecode round trip, bounds and invalid input` |
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L93) | 단위 | 1 | `Same-as-source handles drive roots and nested paths` |
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L100) | 단위 | 1 | `Hardware matrix uses total VRAM, RAM, goal and detection` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L175) | 단위 | 1 | `interrupted is inactive and standalone resume starts queue tracking` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L183) | 단위 | 1 | `unknown duration and out-of-bounds clips cannot silently truncate` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L290) | 단위 | 1 | `Optional SDK counts stay separate, including when registered` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L300) | 단위 | 1 | `Changing source ownership preserves the independently chosen model folder` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L179) | 단위 | 1 | `interrupted is inactive and standalone resume starts queue tracking` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L187) | 단위 | 1 | `unknown duration and out-of-bounds clips cannot silently truncate` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L294) | 단위 | 1 | `Optional SDK counts stay separate, including when registered` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L304) | 단위 | 1 | `Changing source ownership preserves the independently chosen model folder` |
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L28) | 계약 | 1 | `All languages cover every message` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L151) | 계약 | 1 | `private recovery policy names both actions in every locale` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L159) | 계약 | 1 | `private approval is limited to one selected file` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L166) | 계약 | 1 | `approval is bound to the normalized profile origin` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L190) | 계약 | 1 | `auto and florence2 require a target or prompt without a manual mask` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L201) | 계약 | 1 | `OCR rejects empty targets and omits stale visual prompts` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L212) | 계약 | 1 | `ProPainterX applies hardware recommendations including crop padding` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L310) | 계약 | 1 | `Engine setup and update notices distinguish optional and unverified features` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L321) | 계약 | 1 | `Private mode is synchronized by the app even when engine settings are unmounted` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L332) | 계약 | 1 | `Install dialog and cards show the effective source and lock environment overrides` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L155) | 계약 | 1 | `private recovery policy names both actions in every locale` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L163) | 계약 | 1 | `private approval is limited to one selected file` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L170) | 계약 | 1 | `approval is bound to the normalized profile origin` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L194) | 계약 | 1 | `auto and florence2 require a target or prompt without a manual mask` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L205) | 계약 | 1 | `OCR rejects empty targets and omits stale visual prompts` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L216) | 계약 | 1 | `ProPainterX applies hardware recommendations including crop padding` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L314) | 계약 | 1 | `Engine setup and update notices distinguish optional and unverified features` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L325) | 계약 | 1 | `Private mode is synchronized by the app even when engine settings are unmounted` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L336) | 계약 | 1 | `Install dialog and cards show the effective source and lock environment overrides` |
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L53) | 통합 | 1 | `Preferences survive reload and reject corrupt storage` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L223) | 통합 | 1 | `private output edits and picker results never reach saved preferences` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L257) | 통합 | 1 | `queue power requires a live subscription and displays a cancellable reservation without a tick` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L279) | 통합 | 1 | `a late power response cannot revive an already cancelled countdown` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L348) | 통합 | 1 | `SeedVR2 installation stays locked until the saved paths reach the catalog` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L379) | 통합 | 1 | `A failed catalog refresh keeps installation blocked until a successful retry` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L227) | 통합 | 1 | `private output edits and picker results never reach saved preferences` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L261) | 통합 | 1 | `queue power requires a live subscription and displays a cancellable reservation without a tick` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L283) | 통합 | 1 | `a late power response cannot revive an already cancelled countdown` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L352) | 통합 | 1 | `SeedVR2 installation stays locked until the saved paths reach the catalog` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L383) | 통합 | 1 | `A failed catalog refresh keeps installation blocked until a successful retry` |
 
 ### `apps/desktop/tests/`
 
@@ -226,14 +231,15 @@ cargo test --workspace --locked -- --exact --show-output @skip
 
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
-| [lib.rs](../crates/media/src/lib.rs#L843) | 단위 | 1 | `ffprobe_parser_preserves_fractional_fps_and_audio` |
-| [lib.rs](../crates/media/src/lib.rs#L859) | 계약 | 1 | `clip_checkpoint_and_preview_use_lossless_encoding_without_overwriting` |
-| [lib.rs](../crates/media/src/lib.rs#L893) | 계약 | 1 | `final_encode_uses_the_selected_nvenc_codec_and_audio_passthrough` |
-| [lib.rs](../crates/media/src/lib.rs#L912) | 계약 | 1 | `final_encode_with_audio_and_frame_extract_commands_protect_sources` |
-| [lib.rs](../crates/media/src/lib.rs#L1087) | 계약 | 1 | `discovery_rejects_wrong_empty_and_hanging_versions` |
-| [lib.rs](../crates/media/src/lib.rs#L1104) | 계약 | 1 | `discovery_rejects_versionless_for_both_tools` |
-| [lib.rs](../crates/media/src/lib.rs#L1162) | 계약 | 1 | `pair_in_dir_and_bin_dir_detect_local_tools` |
-| [lib.rs](../crates/media/src/lib.rs#L1126) | 통합 | 1 | `discovery_skips_broken_path_and_bundled_pairs` |
+| [lib.rs](../crates/media/src/lib.rs#L1070) | 단위 | 1 | `ffprobe_parser_preserves_fractional_fps_and_audio` |
+| [lib.rs](../crates/media/src/lib.rs#L1086) | 계약 | 1 | `clip_checkpoint_and_preview_use_lossless_encoding_without_overwriting` |
+| [lib.rs](../crates/media/src/lib.rs#L1120) | 계약 | 1 | `final_encode_uses_the_selected_nvenc_codec_and_audio_passthrough` |
+| [lib.rs](../crates/media/src/lib.rs#L1190) | 계약 | 1 | `final_encode_with_audio_and_frame_extract_commands_protect_sources` |
+| [lib.rs](../crates/media/src/lib.rs#L1365) | 계약 | 1 | `discovery_rejects_wrong_empty_and_hanging_versions` |
+| [lib.rs](../crates/media/src/lib.rs#L1382) | 계약 | 1 | `discovery_rejects_versionless_for_both_tools` |
+| [lib.rs](../crates/media/src/lib.rs#L1440) | 계약 | 1 | `pair_in_dir_and_bin_dir_detect_local_tools` |
+| [lib.rs](../crates/media/src/lib.rs#L1404) | 통합 | 1 | `discovery_skips_broken_path_and_bundled_pairs` |
+| [lib.rs](../crates/media/src/lib.rs#L1139) | 계약 | 1 | `final_encode_supports_amd_amf_backend_and_cqp_args` |
 
 ### `crates/media/tests/`
 
@@ -248,48 +254,55 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [artifact_verification.rs](../crates/media/tests/artifact_verification.rs#L245) | 통합 | 1 | `fixture_generator_preserves_existing_files_unless_forced` |
 | [artifact_verification.rs](../crates/media/tests/artifact_verification.rs#L293) | 통합 | 1 | `deep_verification_of_generated_media` |
 | [ffmpeg_roundtrip.rs](../crates/media/tests/ffmpeg_roundtrip.rs#L71) | 통합 | 1 | `ffv1_checkpoint_and_nvenc_output_preserve_the_audio_packets` |
-| [ffmpeg_roundtrip.rs](../crates/media/tests/ffmpeg_roundtrip.rs#L147) | 통합 | 1 | `probe_frame_extraction_and_clip_range_audio_mux_work_end_to_end` |
-| [ffmpeg_roundtrip.rs](../crates/media/tests/ffmpeg_roundtrip.rs#L231) | 통합 | 1 | `soft_mux_srt_into_mp4_and_mkv_preserves_audio_and_subtitle_streams` |
+| [ffmpeg_roundtrip.rs](../crates/media/tests/ffmpeg_roundtrip.rs#L155) | 통합 | 1 | `probe_frame_extraction_and_clip_range_audio_mux_work_end_to_end` |
+| [ffmpeg_roundtrip.rs](../crates/media/tests/ffmpeg_roundtrip.rs#L241) | 통합 | 1 | `soft_mux_srt_into_mp4_and_mkv_preserves_audio_and_subtitle_streams` |
+| [ffmpeg_roundtrip.rs](../crates/media/tests/ffmpeg_roundtrip.rs#L358) | AMF | 1 | `h264_amf_and_hevc_amf_hardware_encode_roundtrip` |
 
 ### `crates/runtime/src/`
 
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
-| [catalog.rs](../crates/runtime/src/catalog.rs#L171) | 계약 | 1 | `builtin_catalog_contains_all_thirteen_v1_engines` |
-| [catalog.rs](../crates/runtime/src/catalog.rs#L376) | 계약 | 1 | `rejects_duplicate_invalid_and_incomplete_entries` |
-| [catalog.rs](../crates/runtime/src/catalog.rs#L391) | 계약 | 1 | `rejects_blank_engine_id_before_gpu_execution` |
-| [catalog.rs](../crates/runtime/src/catalog.rs#L403) | 계약 | 1 | `gpu_requirement_validates_resource_kind_and_positive_minimum` |
+| [catalog.rs](../crates/runtime/src/catalog.rs#L173) | 계약 | 1 | `builtin_catalog_contains_all_thirteen_v1_engines` |
+| [catalog.rs](../crates/runtime/src/catalog.rs#L378) | 계약 | 1 | `rejects_duplicate_invalid_and_incomplete_entries` |
+| [catalog.rs](../crates/runtime/src/catalog.rs#L393) | 계약 | 1 | `rejects_blank_engine_id_before_gpu_execution` |
+| [catalog.rs](../crates/runtime/src/catalog.rs#L405) | 계약 | 1 | `gpu_requirement_validates_resource_kind_and_positive_minimum` |
+| [catalog.rs](../crates/runtime/src/catalog.rs#L445) | 계약 | 1 | `allows_official_rocm_https_indexes_and_rejects_untrusted_urls` |
 | [ffmpeg.rs](../crates/runtime/src/ffmpeg.rs#L491) | 단위 | 1 | `parses_btbn_checksums_manifest` |
 | [ffmpeg.rs](../crates/runtime/src/ffmpeg.rs#L504) | 계약 | 1 | `invalid_staged_pair_preserves_existing_files` |
 | [ffmpeg.rs](../crates/runtime/src/ffmpeg.rs#L521) | 계약 | 1 | `failed_second_move_restores_both_files` |
 | [ffmpeg.rs](../crates/runtime/src/ffmpeg.rs#L536) | 계약 | 1 | `rejects_linked_install_directory` |
 | [ffmpeg.rs](../crates/runtime/src/ffmpeg.rs#L557) | 계약 | 1 | `detect_status_handles_missing_custom_tools` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2082) | 단위 | 1 | `checksum_parsing_and_hashing` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1320) | 계약 | 1 | `rejects_unaccepted_license_and_invalid_ids_before_any_side_effect` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1352) | 계약 | 1 | `byob_engines_register_a_sdk_folder_instead_of_installing_python` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1552) | 계약 | 1 | `uninstall_refuses_links_and_leaves_their_targets_intact` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1584) | 계약 | 1 | `minor_1_linked_envs_root_refuses_lock_file_creation` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1601) | 계약 | 1 | `audit_major_tspan_rejects_corrupt_default_and_checks_valid_digest` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1625) | 계약 | 1 | `flash_weights_require_complete_verified_set` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1820) | 계약 | 1 | `overlap_rejected_on_save_and_launch` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1888) | 계약 | 1 | `diffueraser_ready_only_for_safetensors_without_code` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1903) | 계약 | 1 | `legacy_source_matches_install_view_and_can_return_to_default` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1934) | 계약 | 1 | `seed_sources_share_a_root_but_not_custom_models` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1967) | 계약 | 1 | `source_junction_is_rejected` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1984) | 계약 | 1 | `propainter_checkout_requires_all_three_weights` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2022) | 계약 | 1 | `ensure_uv_prefers_path_then_downloads_once_and_cleans_failed_downloads` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2062) | 계약 | 1 | `uv_asset_names_cover_supported_platforms_only` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2097) | 계약 | 1 | `kukkiri_cuda_runtime_dll_copies_and_verifies_sha256` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2126) | 계약 | 1 | `kukkiri_cuda_runtime_dll_skips_without_pynvvideocodec_and_errors_without_source` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2162) | 계약 | 1 | `kukkiri_cuda_runtime_dll_rejects_links_and_path_escape` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1403) | 통합 | 1 | `install_status_resolve_and_uninstall_with_mock_uv` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1505) | 통합 | 1 | `install_without_lock_file_uses_pyproject_and_pytorch_index` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1529) | 통합 | 1 | `failed_install_rolls_back_and_a_stale_partial_directory_is_replaced` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1662) | 통합 | 1 | `original_archives` |
-| [installer.rs](../crates/runtime/src/installer.rs#L1755) | 통합 | 1 | `legacy_venv_and_external_checkout_survive_source_setup` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2003) | 통합 | 1 | `resolve_requires_an_entrypoint_in_catalog_and_on_disk` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2214) | 통합 | 1 | `kukkiri_install_runs_windows_cuda_dll_post_install_hook` |
-| [installer.rs](../crates/runtime/src/installer.rs#L2299) | 통합 | 1 | `install_parses_hinomo_extra_indexes_and_runs_two_step_no_deps_pip_install` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2542) | 단위 | 1 | `checksum_parsing_and_hashing` |
+| [installer.rs](../crates/runtime/src/installer.rs#L1754) | 계약 | 1 | `rejects_unaccepted_license_and_invalid_ids_before_any_side_effect` |
+| [installer.rs](../crates/runtime/src/installer.rs#L1786) | 계약 | 1 | `byob_engines_register_a_sdk_folder_instead_of_installing_python` |
+| [installer.rs](../crates/runtime/src/installer.rs#L1986) | 계약 | 1 | `uninstall_refuses_links_and_leaves_their_targets_intact` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2018) | 계약 | 1 | `minor_1_linked_envs_root_refuses_lock_file_creation` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2035) | 계약 | 1 | `audit_major_tspan_rejects_corrupt_default_and_checks_valid_digest` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2059) | 계약 | 1 | `flash_weights_require_complete_verified_set` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2254) | 계약 | 1 | `overlap_rejected_on_save_and_launch` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2348) | 계약 | 1 | `diffueraser_ready_only_for_safetensors_without_code` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2363) | 계약 | 1 | `legacy_source_matches_install_view_and_can_return_to_default` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2394) | 계약 | 1 | `seed_sources_share_a_root_but_not_custom_models` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2427) | 계약 | 1 | `source_junction_is_rejected` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2444) | 계약 | 1 | `propainter_checkout_requires_all_three_weights` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2482) | 계약 | 1 | `ensure_uv_prefers_path_then_downloads_once_and_cleans_failed_downloads` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2522) | 계약 | 1 | `uv_asset_names_cover_supported_platforms_only` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2557) | 계약 | 1 | `kukkiri_cuda_runtime_dll_copies_and_verifies_sha256` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2586) | 계약 | 1 | `kukkiri_cuda_runtime_dll_skips_without_pynvvideocodec_and_errors_without_source` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2622) | 계약 | 1 | `kukkiri_cuda_runtime_dll_rejects_links_and_path_escape` |
+| [installer.rs](../crates/runtime/src/installer.rs#L1837) | 통합 | 1 | `install_status_resolve_and_uninstall_with_mock_uv` |
+| [installer.rs](../crates/runtime/src/installer.rs#L1939) | 통합 | 1 | `install_without_lock_file_uses_pyproject_and_pytorch_index` |
+| [installer.rs](../crates/runtime/src/installer.rs#L1963) | 통합 | 1 | `failed_install_rolls_back_and_a_stale_partial_directory_is_replaced` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2096) | 통합 | 1 | `original_archives` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2189) | 통합 | 1 | `legacy_venv_and_external_checkout_survive_source_setup` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2463) | 통합 | 1 | `resolve_requires_an_entrypoint_in_catalog_and_on_disk` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2674) | 통합 | 1 | `kukkiri_install_runs_windows_cuda_dll_post_install_hook` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2759) | 통합 | 1 | `install_parses_hinomo_extra_indexes_and_runs_two_step_no_deps_pip_install` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2322) | 통합 | 1 | `diffueraser_requires_reinstall_when_pipeline_dependencies_change` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2863) | 계약 | 1 | `bundled_hip_info_is_scoped_to_managed_rocm_and_respects_visibility` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2906) | 통합 | 1 | `rocm_and_cuda_environments_coexist_without_reusing_each_others_wheels` |
+| [installer.rs](../crates/runtime/src/installer.rs#L2944) | 통합 | 1 | `rocm_provisioning_bypasses_lock_rewrites_torch_and_strips_nvidia_deps` |
+| [installer.rs](../crates/runtime/src/installer.rs#L3057) | 통합 | 1 | `rocm_kukkiri_ltx_provisioning_installs_rocm_torchaudio_nodeps` |
 
 ### `crates/runtime/src/installer/`
 
@@ -313,7 +326,8 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
 | [lib.rs](../crates/runtime/src/lib.rs#L15) | 통합 | 1 | `background_children_have_no_console_window` |
-| [pipeline.rs](../crates/runtime/src/pipeline.rs#L1337) | 단위 | 1 | `minor_2_mask_regions_enforce_normalized_fit_bounds` |
+| [pipeline.rs](../crates/runtime/src/pipeline.rs#L1352) | 단위 | 1 | `minor_2_mask_regions_enforce_normalized_fit_bounds` |
+| [pipeline.rs](../crates/runtime/src/pipeline.rs#L1337) | 계약 | 1 | `stt_devices_round_trip_to_both_adapters` |
 | [power.rs](../crates/runtime/src/power.rs#L164) | 단위 | 1 | `countdown_executes_once_at_zero` |
 | [power.rs](../crates/runtime/src/power.rs#L181) | 단위 | 1 | `cancellation_including_zero_prevents_execution` |
 | [power.rs](../crates/runtime/src/power.rs#L133) | 계약 | 1 | `sleep_uses_native_boolean_abi_and_reports_os_error` |
@@ -330,14 +344,15 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L4) | 계약 | 1 | `private_subtitle_names_do_not_identify_the_source` |
 | [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L13) | 계약 | 1 | `final_major_02_forced_wait_io_error_blocks_gpu` |
 | [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L40) | 계약 | 1 | `major_m3_resume_does_not_release_unconfirmed_engine_tree` |
-| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L113) | 계약 | 1 | `major_2_preview_sample_rejected_when_gpu_gate_blocked` |
-| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L132) | 계약 | 1 | `major_2_preview_tree_termination_blocks_scheduler_gpu_gate` |
-| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L173) | 계약 | 1 | `progress_forwarder_continues_after_broadcast_lag` |
-| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L217) | 단위 | 1 | `confirmed_lease_drop_allows_next_gpu_job` |
-| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L233) | 통합 | 1 | `uncertain_lease_blocks_gpu_but_completes_cpu_subtitles` |
-| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L299) | 통합 | 1 | `failed_attempt_cleans_only_owned_files_and_uncertain_preview_is_preserved` |
-| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L353) | 통합 | 1 | `restored_gpu_wait_cancellation_discards_private_video_and_preserves_source` |
-| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L433) | 단위 | 1 | `encoder_checks_vram_only_on_resume_and_confirms_recovery` |
+| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L193) | 계약 | 1 | `major_2_preview_sample_rejected_when_gpu_gate_blocked` |
+| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L212) | 계약 | 1 | `major_2_preview_tree_termination_blocks_scheduler_gpu_gate` |
+| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L253) | 계약 | 1 | `progress_forwarder_continues_after_broadcast_lag` |
+| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L297) | 단위 | 1 | `confirmed_lease_drop_allows_next_gpu_job` |
+| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L313) | 통합 | 1 | `uncertain_lease_blocks_gpu_but_completes_cpu_subtitles` |
+| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L379) | 통합 | 1 | `failed_attempt_cleans_only_owned_files_and_uncertain_preview_is_preserved` |
+| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L433) | 통합 | 1 | `restored_gpu_wait_cancellation_discards_private_video_and_preserves_source` |
+| [scheduler/tests.rs](../crates/runtime/src/scheduler/tests.rs#L514) | 단위 | 1 | `encoder_checks_vram_only_on_resume_and_confirms_recovery` |
+| [tests.rs](../crates/runtime/src/scheduler/tests.rs#L91) | 통합 | 1 | `seedvr2_native_failure_survives_scheduler_cleanup_and_retries_only_once` |
 | [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L130) | 통합 | 1 | `missing_output_uses_existing_ancestor_without_creating_it` |
 | [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L142) | 단위 | 1 | `shared_volume_is_measured_once_and_requires_one_full_floor` |
 | [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L156) | 단위 | 1 | `subtitles_for_large_input_need_only_the_fixed_floor` |
@@ -345,7 +360,14 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L173) | 단위 | 1 | `exhausted_volumes_block_subtitles_and_video` |
 | [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L179) | 단위 | 1 | `separate_volumes_require_full_floor_in_both_directions` |
 | [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L195) | 단위 | 1 | `failed_space_probe_is_reused_only_on_the_same_volume` |
-| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1143) | 계약 | 1 | `private_progress_only_exposes_known_stage_labels` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1824) | 계약 | 1 | `private_progress_only_exposes_known_stage_labels` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1699) | 단위 | 1 | `catalog_margin_only_applies_to_matching_radeon_capacity` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1725) | 계약 | 1 | `radeon_catalog_preflight_checks_free_memory_and_preserves_strict_requests` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1774) | 단위 | 1 | `parse_hip_info_prefers_discrete_gpu_over_igpu` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1790) | 단위 | 1 | `parse_hip_info_falls_back_to_igpu_when_only_igpu_exists` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1807) | 단위 | 1 | `memory_samples_match_the_hip_card_and_preserve_zero_free` |
+| [radeon_windows.rs](../crates/runtime/src/supervisor/radeon_windows.rs#L147) | 단위 | 1 | `rx_names_select_specific_wheels_without_guessing_unknown_architectures` |
+| [radeon_windows.rs](../crates/runtime/src/supervisor/radeon_windows.rs#L173) | 실 GPU E2E | 1 | `real_dxgi_without_rocm_tools` |
 | [translate.rs](../crates/runtime/src/translate.rs#L340) | 계약 | 1 | `major_m6_transport_rejects_insecure_remote_before_credentials` |
 | [updates.rs](../crates/runtime/src/updates.rs#L682) | 계약 | 1 | `app_semver_order_and_safe_release_urls` |
 | [updates.rs](../crates/runtime/src/updates.rs#L732) | 계약 | 1 | `app_release_filters_and_summary` |
@@ -429,6 +451,7 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [mosaic_kukkiri_ltx_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_ltx_smoke.rs#L352) | 통합 | 1 | `non_dry_run_without_kukkiri_reports_model_missing` |
 | [mosaic_kukkiri_ltx_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_ltx_smoke.rs#L422) | 통합 | 1 | `ltx_skip_check_is_parsed_and_skipped_output_reports_invalid_input` |
 | [mosaic_kukkiri_ltx_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_ltx_smoke.rs#L527) | 통합 | 1 | `ltx_ffv1_mkv_triggers_nvdec_transcode_and_prepares_h264_mp4` |
+| [mosaic_kukkiri_ltx_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_ltx_smoke.rs#L585) | 통합 | 1 | `ltx_rocm_invokes_hinomo_device_shim_without_pynvvideocodec` |
 | [mosaic_kukkiri_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_smoke.rs#L355) | 계약 | 1 | `catalog_defaults_match_kukkiri_engine` |
 | [mosaic_kukkiri_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_smoke.rs#L158) | 통합 | 1 | `invalid_payloads_are_rejected_with_invalid_input` |
 | [mosaic_kukkiri_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_smoke.rs#L205) | 통합 | 1 | `dry_run_restore_writes_lossless_and_h264_outputs_with_progress` |
@@ -437,6 +460,7 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [mosaic_kukkiri_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_smoke.rs#L312) | 통합 | 1 | `non_dry_run_without_kukkiri_reports_model_missing` |
 | [mosaic_kukkiri_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_smoke.rs#L373) | 통합 | 1 | `skip_check_is_parsed_and_skipped_output_reports_invalid_input` |
 | [mosaic_kukkiri_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_smoke.rs#L454) | 통합 | 1 | `ffv1_mkv_triggers_nvdec_transcode_and_prepares_h264_mp4` |
+| [mosaic_kukkiri_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_smoke.rs#L512) | 계약 | 1 | `rocm_and_medium_sensitivity_are_supported_without_pynvvideocodec` |
 | [stt_kotoba_smoke.rs](../crates/runtime/tests/stt_kotoba_smoke.rs#L358) | 계약 | 1 | `catalog_defaults_match_kotoba_whisper_contract` |
 | [stt_kotoba_smoke.rs](../crates/runtime/tests/stt_kotoba_smoke.rs#L141) | 통합 | 1 | `invalid_payloads_are_rejected_with_invalid_input` |
 | [stt_kotoba_smoke.rs](../crates/runtime/tests/stt_kotoba_smoke.rs#L206) | 통합 | 1 | `dry_run_outputs_subtitle_track_json_with_progress` |
@@ -451,12 +475,13 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [stt_whisperx_smoke.rs](../crates/runtime/tests/stt_whisperx_smoke.rs#L323) | 통합 | 1 | `non_dry_run_reports_model_missing_or_unsupported_when_uninstalled` |
 | [upscale_flashvsr_smoke.rs](../crates/runtime/tests/upscale_flashvsr_smoke.rs#L86) | 통합 | 1 | `dry_run_emits_progress_and_result_with_decodable_video` |
 | [upscale_flashvsr_smoke.rs](../crates/runtime/tests/upscale_flashvsr_smoke.rs#L151) | 통합 | 1 | `invalid_options_and_offline_missing_models_fail_before_native_imports` |
-| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L471) | 계약 | 1 | `catalog_defaults_match_seedvr2_3b_and_7b_engines` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L526) | 계약 | 1 | `catalog_defaults_match_seedvr2_3b_and_7b_engines` |
 | [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L173) | 통합 | 1 | `rejects_non_4n_plus_1_batch_size_and_invalid_params` |
-| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L293) | 통합 | 1 | `dry_run_upscale_3b_and_7b_write_exact_2x_and_4x_outputs` |
-| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L342) | 통합 | 1 | `dry_run_upscale_honours_clip_range` |
-| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L370) | 통합 | 1 | `cancel_stops_batch_loop_and_removes_partial_output` |
-| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L420) | 통합 | 1 | `missing_or_corrupt_weights_are_rejected_before_imports` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L348) | 통합 | 1 | `dry_run_upscale_3b_and_7b_write_exact_2x_and_4x_outputs` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L397) | 통합 | 1 | `dry_run_upscale_honours_clip_range` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L425) | 통합 | 1 | `cancel_stops_batch_loop_and_removes_partial_output` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L475) | 통합 | 1 | `missing_or_corrupt_weights_are_rejected_before_imports` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L293) | 통합 | 1 | `native_worker_exit_restarts_once_in_a_clean_directory` |
 | [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L374) | 계약 | 1 | `catalog_defaults_match_tspan_engine` |
 | [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L162) | 통합 | 1 | `invalid_payloads_are_rejected_with_invalid_input` |
 | [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L223) | 통합 | 1 | `dry_run_upscale_writes_exact_2x_and_4x_ffv1_and_mp4_with_progress` |
@@ -481,8 +506,9 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [watermark_lama_smoke.rs](../crates/runtime/tests/watermark_lama_smoke.rs#L298) | 통합 | 1 | `cancel_stops_the_frame_loop_and_removes_the_partial_output` |
 | [watermark_propainterx_smoke.rs](../crates/runtime/tests/watermark_propainterx_smoke.rs#L179) | 통합 | 1 | `invalid_input_and_offline_guards_precede_video_decode` |
 | [watermark_propainterx_smoke.rs](../crates/runtime/tests/watermark_propainterx_smoke.rs#L254) | 통합 | 1 | `dry_run_inpaint_writes_ffv1_and_mp4_with_chunk_progress` |
-| [watermark_propainterx_smoke.rs](../crates/runtime/tests/watermark_propainterx_smoke.rs#L297) | 통합 | 1 | `dry_run_inpaint_honours_clip_range` |
-| [watermark_propainterx_smoke.rs](../crates/runtime/tests/watermark_propainterx_smoke.rs#L325) | 통합 | 1 | `cancel_stops_chunk_loop_and_removes_partial_output` |
+| [watermark_propainterx_smoke.rs](../crates/runtime/tests/watermark_propainterx_smoke.rs#L370) | 통합 | 1 | `dry_run_inpaint_honours_clip_range` |
+| [watermark_propainterx_smoke.rs](../crates/runtime/tests/watermark_propainterx_smoke.rs#L398) | 통합 | 1 | `cancel_stops_chunk_loop_and_removes_partial_output` |
+| [watermark_propainterx_smoke.rs](../crates/runtime/tests/watermark_propainterx_smoke.rs#L298) | 실 GPU E2E | 1 | `real_rocm_reuses_models_across_a_full_chunk_and_a_short_tail` |
 
 ### `engines/sdk/`
 
@@ -492,12 +518,26 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [test_cli_progress.py](../engines/sdk/test_cli_progress.py#L18) | 단위 | 5 | `test_cr_before_eof`, `test_mixed_boundaries_and_final_fragment`, `test_long_line_is_bounded_and_next_line_survives`, `test_huggingface_file_and_ansi`, `test_fetching_files` |
 | [test_cli_progress.py](../engines/sdk/test_cli_progress.py#L66) | 단위 | 4 | `test_urllib_and_unknown_total`, `test_inference_and_noise`, `test_path_and_private_filename`, `test_throttle` |
 | [test_cli_progress.py](../engines/sdk/test_cli_progress.py#L119) | 계약 | 2 | `test_private_drain_preserves_tail_and_inference`, `test_cancelled_drain_keeps_diagnostics` |
+| [test_hinomo_device.py](../engines/sdk/test_hinomo_device.py#L29) | 단위 | 1 | `test_seedvr2_temporal_convolution_matches_conv3d` |
+| [test_hinomo_device.py](../engines/sdk/test_hinomo_device.py#L52) | 계약 | 1 | `test_seedvr2_windows_hip_allocator_and_gfx1030_compute_dtype` |
+| [test_hinomo_device.py](../engines/sdk/test_hinomo_device.py#L75) | 단위 | 1 | `test_is_rocm_detects_hip_version` |
+| [test_hinomo_device.py](../engines/sdk/test_hinomo_device.py#L81) | 계약 | 1 | `test_select_torch_device_modes` |
+| [test_hinomo_device.py](../engines/sdk/test_hinomo_device.py#L96) | 단위 | 1 | `test_is_gpu_oom_detects_cuda_and_hip` |
+| [test_hinomo_device.py](../engines/sdk/test_hinomo_device.py#L106) | 단위 | 1 | `test_supports_int_mm_probes_and_handles_runtime_error` |
+| [test_hinomo_device.py](../engines/sdk/test_hinomo_device.py#L135) | 계약 | 1 | `test_patch_kukkiri_ltx_int8_linear_noop_on_cuda_or_when_int_mm_supported` |
+| [test_hinomo_device.py](../engines/sdk/test_hinomo_device.py#L156) | 단위 | 1 | `test_patched_int8_linear_matches_fp32_reference` |
+| [test_hinomo_device.py](../engines/sdk/test_hinomo_device.py#L208) | 단위 | 1 | `test_run_kukkiri_cli_selects_discrete_gpu_before_importing_torch` |
 | [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L20) | 단위 | 5 | `test_bounds`, `test_text_priority_and_final_preservation`, `test_threshold_inclusive_and_clear_after_expansion`, `test_motion_until_keep_zone`, `test_interpolation_matches_once_by_distance_and_iou` |
 | [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L135) | 단위 | 1 | `test_dry_run_and_disabled` |
 | [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L30) | 계약 | 5 | `test_invalid_options`, `test_auto_requires_targets_or_manual_mask`, `test_ocr_requires_explicit_targets_and_excludes_subtitles`, `test_visual_prompt_cannot_fall_back_to_unrestricted_ocr`, `test_missing_model_before_heavy_import` |
 | [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L151) | 계약 | 5 | `test_unsupported_and_auto_fallback`, `test_easyocr_download_guard`, `test_florence_tasks`, `test_diffueraser_rejects_executable_models_without_importing_them`, `test_seed_source_override_never_falls_back` |
-| [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L248) | 계약 | 2 | `test_auto_download_preserves_overlapping_source_weights`, `test_verified_download_and_offline` |
-| [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L309) | 통합 | 1 | `test_cli_mask_and_compositing` |
+| [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L313) | 계약 | 2 | `test_auto_download_preserves_overlapping_source_weights`, `test_verified_download_and_offline` |
+| [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L447) | 통합 | 1 | `test_cli_mask_and_compositing` |
+| [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L224) | 단위 | 1 | `test_diffueraser_selects_fp16_only_when_default_weights_are_absent` |
+| [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L239) | 계약 | 1 | `test_sd_inpaint_preserves_shape_and_bounds` |
+| [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L246) | 계약 | 1 | `test_filtered_inpaint_keeps_original_pixels_and_warns_once` |
+| [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L374) | 실 GPU E2E | 1 | `test_managed_propainter_optimized_tensors` |
+| [test_watermark_detect.py](../engines/sdk/test_watermark_detect.py#L429) | 계약 | 1 | `test_propainter_constructors_reuse_only_matching_weights_and_settings` |
 
 ### `tests/fixtures/`
 

@@ -12,9 +12,14 @@ on:
         type: boolean
         default: false
       run_gpu_e2e:
-        description: Run NVENC and real LaMa CUDA E2E on the self-hosted GPU runner
+        description: Run hardware encoding tests and real LaMa E2E on the self-hosted GPU runner
         type: boolean
         default: false
+      gpu_backend:
+        description: GPU stack installed on the self-hosted runner
+        type: choice
+        options: [cuda, rocm]
+        default: cuda
 
 permissions:
   contents: read
@@ -52,7 +57,7 @@ jobs:
           python-version: '3.12'
       - name: Install and verify Python test dependencies
         run: |
-          python -m pip install av opencv-python-headless numpy pillow
+          python -m pip install av opencv-python-headless numpy pillow jsonschema
           python -c "import av, cv2, numpy, PIL, importlib.util; assert importlib.util.find_spec('kukkiri') is None"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (Test-Path Env:HINOMO_PROPAINTERX_DIR) { throw 'Unexpected ProPainterX source override' }
@@ -113,6 +118,10 @@ jobs:
         run: python tests/fixtures/mock_engine.py
       - name: Runtime license notices
         run: python scripts/check-runtime-notices.py
+      - name: Verify the GPU report format without hardware
+        run: |
+          ./scripts/run-gpu-verification.ps1 -DryRun -OutputDir "$env:RUNNER_TEMP/reports"
+          python scripts/check-gpu-reports.py "$env:RUNNER_TEMP/reports"
       - name: Generate all default media fixtures
         run: python -B scripts/generate-test-fixtures.py --output-dir "$env:RUNNER_TEMP/fixtures"
       - name: Prepare original_archives inputs
@@ -138,25 +147,30 @@ jobs:
           $log = Join-Path $env:RUNNER_TEMP 'cargo-test.log'
           $PSNativeCommandUseErrorActionPreference = $false
           $nvenc = @(& ./scripts/run-gpu-verification.ps1 -ListNvencTests)
+          $amf = @(& ./scripts/run-gpu-verification.ps1 -ListAmfTests)
+          $hardware = @(($nvenc + $amf) | Sort-Object -Unique)
+          $expectedIgnored = @(
+            'm2_wave3_real_lama_cuda_vertical_e2e'
+            'm2_wave3_real_lama_rocm_vertical_e2e'
+            'supervisor::radeon_windows::tests::real_dxgi_without_rocm_tools'
+            'real_rocm_reuses_models_across_a_full_chunk_and_a_short_tail'
+          )
           $listed = @(cargo test --workspace --locked -- --list | Where-Object { $_ -cmatch ': test$' })
           if ($LASTEXITCODE -or !$listed.Count) { throw 'Cannot enumerate Rust tests' }
           $names = @($listed -creplace ': test$', '')
-          $deferred = @($names | Where-Object { $_ -cin $nvenc })
-          if (Compare-Object $nvenc $deferred -CaseSensitive) { throw 'Stale NVENC test list' }
-          $lama = 'm2_wave3_real_lama_cuda_vertical_e2e'
-          $lamaRocm = 'm2_wave3_real_lama_rocm_vertical_e2e'
-          if (@($names -ceq $lama).Count -ne 1) { throw 'Expected exactly one real LaMa CUDA test in the workspace list' }
-          if (@($names -ceq $lamaRocm).Count -ne 1) { throw 'Expected exactly one real LaMa ROCm test in the workspace list' }
-          $expected = @($names | Where-Object { $_ -cnotin $nvenc -and $_ -cne $lama -and $_ -cne $lamaRocm })
-          $skip = foreach ($name in $nvenc) { '--skip'; $name }
+          $excluded = $hardware + $expectedIgnored
+          $listedExclusions = @($names | Where-Object { $_ -cin $excluded })
+          if (Compare-Object $excluded $listedExclusions -CaseSensitive) { throw 'Stale hardware or ignored test list' }
+          $expected = @($names | Where-Object { $_ -cnotin $excluded })
+          $skip = foreach ($name in $hardware) { '--skip'; $name }
           cargo test --workspace --locked -- --exact --show-output @skip 2>&1 | Tee-Object -FilePath $log
           $testExit = $LASTEXITCODE
           $executed = [Collections.Generic.List[string]]::new()
-          $lamaIgnored = $false
+          $ignoredNames = [Collections.Generic.List[string]]::new()
           $passed = $failed = $ignored = $filtered = $skips = 0
           foreach ($line in Get-Content -LiteralPath $log) {
             if ($line -cmatch '^test (.+) \.\.\. ok$') { $executed.Add($Matches[1]) }
-            if ($line -cmatch "^test $lama \.\.\. ignored(,|$)") { $lamaIgnored = $true }
+            if ($line -cmatch '^test (.+) \.\.\. ignored(,|$)') { $ignoredNames.Add($Matches[1]) }
             if ($line -match 'SKIP:|Skipping fixture tests:') { $skips++ }
             if ($line -match '^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out;') {
               $passed += [int]$Matches[1]
@@ -169,14 +183,17 @@ jobs:
             '### Rust GPU-free tests'
             "Listed $($names.Count), expected GPU-free passes $($expected.Count)"
             ''
-            '| Passed | Failed | Ignored (LaMa CUDA) | Deferred | SKIP messages | Cargo exit |'
+            '| Passed | Failed | Ignored | Deferred | SKIP messages | Cargo exit |'
             '| ---: | ---: | ---: | ---: | ---: | ---: |'
             "| $passed | $failed | $ignored | $filtered | $skips | $testExit |"
-            '### Deferred (NVENC hardware required)'
-            foreach ($name in $nvenc) { "- $name" }
+            '### Ignored hardware tests'
+            foreach ($name in $ignoredNames) { "- $name" }
+            '### Deferred hardware encoding tests'
+            foreach ($name in $hardware) { "- $name" }
           ) >> $env:GITHUB_STEP_SUMMARY
           if ($testExit -ne 0) { exit $testExit }
-          if ($skips -or $failed -or !$lamaIgnored -or $ignored -ne 2 -or $filtered -ne $nvenc.Count -or
+          if ($skips -or $failed -or $ignored -ne $expectedIgnored.Count -or $filtered -ne $hardware.Count -or
+              (Compare-Object $expectedIgnored $ignoredNames.ToArray() -CaseSensitive) -or
               $names.Count -ne ($passed + $failed + $ignored + $filtered) -or
               $passed -ne $expected.Count -or $executed.Count -ne $passed -or
               (Compare-Object $expected $executed.ToArray() -CaseSensitive)) {
@@ -231,15 +248,28 @@ jobs:
           python -m venv "$env:RUNNER_TEMP/video-tests"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $python = "$env:RUNNER_TEMP/video-tests/Scripts/python.exe"
-          & $python -m pip install av opencv-python-headless numpy
+          & $python -m pip install av opencv-python-headless numpy pillow jsonschema
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "HINOMO_PYTHON=$python" >> $env:GITHUB_ENV
       - name: NVENC hardware tests
+        if: inputs.gpu_backend == 'cuda'
         shell: powershell
         run: ./scripts/run-gpu-verification.ps1 -RunNvencSuite
       - name: Real LaMa CUDA E2E
+        if: inputs.gpu_backend == 'cuda'
         shell: powershell
         run: ./scripts/run-gpu-verification.ps1 -RunRealLama
+      - name: AMF hardware tests
+        if: inputs.gpu_backend == 'rocm'
+        shell: powershell
+        run: ./scripts/run-gpu-verification.ps1 -RunAmfSuite
+      - name: Real LaMa ROCm E2E
+        if: inputs.gpu_backend == 'rocm'
+        shell: powershell
+        run: ./scripts/run-gpu-verification.ps1 -RunRealLamaRocm
+      - name: Check GPU report schema and evidence
+        if: always()
+        run: '& $env:HINOMO_PYTHON scripts/check-gpu-reports.py dist/verification'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

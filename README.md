@@ -51,6 +51,8 @@ These screenshots show the actual frontend with simulated desktop responses. The
 
 ## Quick Start (Portable ZIP)
 
+Windows Radeon support is experimental in `exp/amd`. The official v1.3.0 ZIP predates these changes. Use a build of this branch for ROCm and AMF. The hardware checks here cover an RX 6800 XT (gfx1030). Other Radeon architectures still need device testing.
+
 Use Windows 11 x64 with Microsoft Edge WebView2 Runtime, a GPU compatible with NVIDIA CUDA or AMD ROCm, and a compatible graphics driver. Video export requires both the GPU and FFmpeg to support the matching encoder (NVIDIA NVENC or AMD AMF).
 
 If `ffmpeg` and `ffprobe` are not on PATH yet, click **Install FFmpeg** in the top banner or Engine Settings after launching the app to download and verify them automatically. Automatic installation saves both tools to `<data_dir>/tools/ffmpeg/bin` in the app data folder. For manual setup, put both `ffmpeg.exe` and `ffprobe.exe` there or add their folder to `PATH`.
@@ -250,6 +252,10 @@ The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provid
 
 Install a compatible AMD graphics driver first. A system-wide ROCm SDK is optional. When you install a PyTorch engine in Engine Settings, Hinomo installs ROCm PyTorch and the required libraries in that engine's `.venv`. Connect to the internet for the first installation.
 
+After installing or refreshing FFmpeg, the workbench checks the available codecs again. If you switch between CUDA and ROCm, install the engines for the current GPU before resuming unfinished stages. Completed stages can reuse valid checkpoints.
+
+Speech adapters accept `auto`, `cuda`, `rocm` and `cpu`. The desktop app selects `rocm` on the ROCm backend. Kotoba-Whisper and WhisperX use CPU int8 by default for CTranslate2 speech recognition on Radeon. WhisperX uses the ROCm GPU for PyTorch alignment.
+
 Hinomo prefers a discrete Radeon reported by `hipInfo`. When the system tool is missing or fails, it enumerates adapters with Windows DXGI. Recognized RX 6000, 7000 and 9000 models use architecture-specific ROCm packages. Unrecognized architectures use `device-all`. Windows and HIP can number GPUs differently, so the engine's own `hipInfo` can provide the launch index. An existing `HIP_VISIBLE_DEVICES` setting is preserved.
 
 The table lists nominal VRAM capacity. When Windows and HIP both report free memory for the same discrete GPU, Hinomo uses the lower value. When a Radeon reports a total at or up to 256 MiB below a matching whole-GiB minimum, the free-memory check allows up to 1/16 of that capacity for system reservations, capped at 1 GiB. For example, SeedVR2 7B needs at least 15,360 MiB free on a 16 GiB Radeon. Smaller capacity classes and explicitly higher memory requests receive no allowance. Actual memory use depends on resolution and batch size.
@@ -281,7 +287,7 @@ The table lists nominal VRAM capacity. When Windows and HIP both report free mem
 
 The [hardware tier](crates/core/src/domain.rs) uses total VRAM in MiB. The five ranges are below 8,000, 8,000–11,999, 12,000–15,999, 16,000–23,999 and 24,000 or more. Actual execution also checks available VRAM.
 
-The [preset matrix](apps/desktop/src/lib/hardwarePresets.ts) uses total VRAM and system RAM. When detection succeeds, use the first matching row.
+The [preset matrix](apps/desktop/src/lib/hardwarePresets.ts) uses the same total VRAM, system RAM and quality criteria for every GPU, including gfx1030. When detection succeeds, use the first matching row.
 
 | Condition | Fast | Balanced | Max quality |
 |---|---|---|---|
@@ -323,11 +329,11 @@ Run the [packaging script](scripts/package-portable-zip.ps1) from the repository
 powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 ```
 
-The script remaps build paths, scans for local paths and account names, checks the 34-file allowlist, extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
+The script remaps build paths, scans for local paths and account names, checks the executable and every file in the [managed list](scripts/portable-files.txt), extracts the archive and verifies SHA-256. Release maintainers can pass `-SigningKeyPath` to generate and verify `update-manifest.json` and `update-manifest.json.sig` alongside the ZIP and checksum. Keep the private key outside the repository and release directory.
 
 ## Verification Scope & Platform Support
 
-The automated suite covers 49 Node tests (`npm test`), 32 Python SDK tests (`test_*.py`) and 318 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 295 Rust tests without a GPU. The optional `verify-portable-zip` job checks the release archive. The optional `verify-real-gpu` job runs 22 NVENC tests and one LaMa CUDA end-to-end test.
+The suite contains 49 Node tests, 46 Python SDK tests and 342 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 315 Rust tests without a GPU. Three Python tests require additional PyTorch or ROCm resources. The optional `verify-portable-zip` job checks the release archive. Select CUDA or ROCm for [hardware verification](docs/GPU-VERIFICATION.md) to run 22 NVENC or 23 AMF tests followed by the corresponding LaMa end-to-end test.
 
 The runtime notice check compares all 215 external Windows Rust crates with the license inventory. See the release notes for measured results and the limits of the verification.
 
