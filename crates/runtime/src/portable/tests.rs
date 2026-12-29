@@ -445,7 +445,7 @@ fn interrupted_install_never_starts_mixed_adapters() {
     if std::env::var_os("HINOMO_TEST_INTERRUPTED").is_some() {
         let (root, home) = locations(&exe).unwrap();
         let owned = inventory(&exe).unwrap();
-        assert_eq!(owned.len(), 34);
+        assert_eq!(owned.len(), OWNED.len() + 1);
         let mut tx = Transaction::begin(&root, &home, TAG, owned.clone()).unwrap();
         tx.new = owned.clone();
         for e in tx
@@ -730,7 +730,7 @@ fn moved_install_blocks_incomplete_updates_and_accepts_verified_completion() {
         let app = root.join(EXE);
         fs::copy(&exe, &app).unwrap();
         let owned = inventory(&app).unwrap();
-        assert_eq!(owned.len(), 34);
+        assert_eq!(owned.len(), OWNED.len() + 1);
         let mut tx = Transaction::begin(&root, &home, TAG, owned.clone()).unwrap();
         tx.new = owned.clone();
         for e in tx
