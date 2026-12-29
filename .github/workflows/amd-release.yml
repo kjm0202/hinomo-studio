@@ -62,7 +62,8 @@ jobs:
       - run: npm test
         working-directory: apps/desktop
       - name: Check AMD updater and portable recovery
-        run: cargo test --locked -p hinomo-runtime --lib -- updates:: portable::
+        run: |
+          cargo test --locked -p hinomo-runtime --lib -- updates:: portable::
       - name: Build desktop with embedded UI and verify portable ZIP
         shell: pwsh
         run: ./scripts/package-portable-zip.ps1
