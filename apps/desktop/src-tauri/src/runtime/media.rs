@@ -8,7 +8,6 @@ use base64::Engine as _;
 use hinomo_core::domain::{
     recommended_params, ClipRange, HardwareTier, PreviewSample, PrivateMode, SourceMedia,
 };
-use hinomo_media::NvencCodec;
 use hinomo_runtime::pipeline::{
     PipelineError, PreviewStagesRequest, VideoStageSpec, WatermarkLamaParams,
     MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID,
@@ -17,7 +16,7 @@ use hinomo_runtime::pipeline::{
     WATERMARK_PROPAINTERX_ENGINE_ID,
 };
 use hinomo_runtime::supervisor::detect_hardware_tier as runtime_detect_hardware_tier;
-use hinomo_runtime::supervisor::{DetectedHardwareTier, GpuVendor};
+use hinomo_runtime::supervisor::{DetectedHardwareTier, GpuDeviceInfo, GpuVendor};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -66,78 +65,61 @@ fn png_data_url(bytes: &[u8]) -> String {
 }
 
 impl AppRuntime {
-    pub async fn detect_hardware_tier(&self) -> HardwareTierResponse {
-        let info = self.gpu_monitor.device_info().await;
-        if let Some(ref dev) = info {
-            if let Ok(mut guard) = self.cached_gpu_info.lock() {
-                *guard = Some(dev.clone());
-            }
-        }
-        let supported_codecs = {
-            let cached = self.supported_codecs.lock().ok().and_then(|g| g.clone());
-            if let Some(codecs) = cached {
-                codecs
+    pub(super) async fn gpu_reading(
+        &self,
+    ) -> (Option<GpuDeviceInfo>, Option<DetectedHardwareTier>) {
+        let probe = async {
+            if let Some(gpu) = self.gpu_monitor.device_info().await {
+                if let Ok(mut guard) = self.cached_gpu_info.lock() {
+                    *guard = Some(gpu.clone());
+                }
+                let tier = DetectedHardwareTier {
+                    tier: HardwareTier::from_vram_mb(gpu.total_vram_mb),
+                    total_vram_mb: gpu.total_vram_mb,
+                    available_vram_mb: gpu.available_vram_mb,
+                };
+                (Some(gpu), Some(tier))
             } else {
-                let tools = self.current_media_tools();
-                let backend = self.encoder_backend;
-                let detected_codecs =
-                    tokio::task::spawn_blocking(move || tools.detect_supported_codecs(backend))
+                (
+                    None,
+                    runtime_detect_hardware_tier(self.gpu_monitor.as_ref())
                         .await
-                        .unwrap_or_else(|_| {
-                            vec![NvencCodec::Hevc, NvencCodec::Av1, NvencCodec::H264]
-                        });
-                if let Ok(mut guard) = self.supported_codecs.lock() {
-                    *guard = Some(detected_codecs.clone());
-                }
-                detected_codecs
+                        .ok(),
+                )
             }
         };
-        let gpu_vendor = info.as_ref().map_or(GpuVendor::Unknown, |d| d.vendor);
-        let gpu_name = info.as_ref().map(|d| d.name.clone());
-        let gpu_arch = info.as_ref().and_then(|d| d.arch.clone());
-        let compute_backend = self.compute_backend.label().to_owned();
-        let detection = match info {
-            Some(gpu) => Ok(DetectedHardwareTier {
-                tier: HardwareTier::from_vram_mb(gpu.total_vram_mb),
-                total_vram_mb: gpu.total_vram_mb,
-                available_vram_mb: gpu.available_vram_mb,
-            }),
-            None => runtime_detect_hardware_tier(self.gpu_monitor.as_ref()).await,
-        };
-        match detection {
-            Ok(detected) => HardwareTierResponse {
-                detected: true,
-                tier: detected.tier,
-                tier_key: hardware_tier_key(detected.tier).to_owned(),
-                tier_label: hardware_tier_label(detected.tier).to_owned(),
-                total_vram_mb: detected.total_vram_mb,
-                available_vram_mb: detected.available_vram_mb,
-                recommended_params: preset_map_for_tier(detected.tier),
-                gpu_vendor,
-                gpu_name,
-                gpu_arch,
-                encoder_backend: self.encoder_backend,
-                compute_backend,
-                supported_codecs,
-            },
-            Err(_) => {
-                let fallback = HardwareTier::Below8Gb;
-                HardwareTierResponse {
-                    detected: false,
-                    tier: fallback,
-                    tier_key: hardware_tier_key(fallback).to_owned(),
-                    tier_label: hardware_tier_label(fallback).to_owned(),
-                    total_vram_mb: 0,
-                    available_vram_mb: 0,
-                    recommended_params: preset_map_for_tier(fallback),
-                    gpu_vendor,
-                    gpu_name,
-                    gpu_arch,
-                    encoder_backend: self.encoder_backend,
-                    compute_backend,
-                    supported_codecs,
-                }
-            }
+        tokio::time::timeout(std::time::Duration::from_secs(10), probe)
+            .await
+            .unwrap_or_default()
+    }
+
+    pub async fn detect_hardware_tier(&self) -> HardwareTierResponse {
+        let tools = self.current_media_tools();
+        let ((info, detection), encoders) = tokio::join!(
+            self.gpu_reading(),
+            tokio::task::spawn_blocking(move || tools.encoder_capabilities().clone()),
+        );
+        let encoders = encoders.unwrap_or_default();
+        let detected = detection.is_some();
+        let reading = detection.unwrap_or(DetectedHardwareTier {
+            tier: HardwareTier::Below8Gb,
+            total_vram_mb: 0,
+            available_vram_mb: 0,
+        });
+        HardwareTierResponse {
+            detected,
+            tier: reading.tier,
+            tier_key: hardware_tier_key(reading.tier).to_owned(),
+            tier_label: hardware_tier_label(reading.tier).to_owned(),
+            total_vram_mb: reading.total_vram_mb,
+            available_vram_mb: reading.available_vram_mb,
+            recommended_params: preset_map_for_tier(reading.tier),
+            gpu_vendor: info.as_ref().map_or(GpuVendor::Unknown, |d| d.vendor),
+            gpu_name: info.as_ref().map(|d| d.name.clone()),
+            gpu_arch: info.and_then(|d| d.arch),
+            encoder_backend: encoders.backend,
+            compute_backend: self.compute_backend().label().to_owned(),
+            supported_codecs: encoders.supported_codecs,
         }
     }
 

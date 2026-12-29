@@ -33,6 +33,8 @@ pub enum SchedulerError {
     State,
     #[error("Job is not resumable")]
     NotResumable,
+    #[error("Cannot resume {engine_id}: {reason}. Reinstall this engine for the current GPU in Engine Settings and resume again.")]
+    ResumeEngine { engine_id: String, reason: String },
     #[error("Job is already active")]
     JobAlreadyActive,
     #[error("Job storage failed: {0}")]

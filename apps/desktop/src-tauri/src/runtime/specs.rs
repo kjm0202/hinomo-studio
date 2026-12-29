@@ -76,7 +76,7 @@ impl AppRuntime {
                                 .as_ref()
                                 .is_none_or(|p| p.to_string_lossy().trim().is_empty()) =>
                         {
-                            self.installer
+                            self.installer()
                                 .saved_model(&engine_id)
                                 .map_err(|e| e.to_string())?
                         }
@@ -509,7 +509,7 @@ impl AppRuntime {
                         let model_path = match model_path {
                             Some(p) if !p.as_os_str().is_empty() => Some(p),
                             _ => self
-                                .installer
+                                .installer()
                                 .saved_model(&engine_id)
                                 .map_err(|e| e.to_string())?,
                         };

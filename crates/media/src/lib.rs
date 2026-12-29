@@ -7,7 +7,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -258,10 +258,22 @@ pub enum MediaToolsSource {
     Missing,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncoderCapabilities {
+    pub backend: Option<VideoEncoderBackend>,
+    /// None means probing could not finish. An empty list means all tested encoders failed.
+    pub supported_codecs: Option<Vec<NvencCodec>>,
+}
+
+const ENCODER_PROBE_BUDGET: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub struct MediaTools {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
+    // Cloned tool handles share one probe. A new discovery, including an in-place
+    // install at the same path, gets its own cache and cannot race an old probe.
+    encoders: Arc<OnceLock<EncoderCapabilities>>,
 }
 
 impl Default for MediaTools {
@@ -275,6 +287,7 @@ impl MediaTools {
         Self {
             ffmpeg: ffmpeg.into(),
             ffprobe: ffprobe.into(),
+            encoders: Arc::default(),
         }
     }
 
@@ -305,10 +318,13 @@ impl MediaTools {
     }
 
     pub fn probe_encoder_usable(&self, encoder: &str) -> bool {
-        if encoder.is_empty() {
-            return false;
+        self.probe_encoder_until(encoder, Instant::now() + ENCODER_PROBE_BUDGET) == Some(true)
+    }
+
+    fn probe_encoder_until(&self, encoder: &str, deadline: Instant) -> Option<bool> {
+        if encoder.is_empty() || Instant::now() >= deadline {
+            return None;
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
         let args = [
             "-hide_banner",
             "-loglevel",
@@ -336,53 +352,88 @@ impl MediaTools {
             .spawn()
         {
             Ok(child) => child,
-            Err(_) => return false,
+            Err(_) => return None,
         };
         loop {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return None;
             }
             match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
+                Ok(Some(status)) => return Some(status.success()),
                 Ok(None) => thread::sleep(Duration::from_millis(15)),
                 Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return false;
+                    return None;
                 }
             }
         }
     }
 
-    pub fn detect_encoder_backend(&self) -> VideoEncoderBackend {
-        if let Some(override_backend) = std::env::var_os("HINOMO_ENCODER_BACKEND") {
-            let value = override_backend.to_string_lossy().to_ascii_lowercase();
-            match value.as_str() {
-                "amf" | "vce" => return VideoEncoderBackend::Amf,
-                "nvenc" => return VideoEncoderBackend::Nvenc,
-                _ => {}
-            }
-        }
-        if self.probe_encoder_usable("hevc_nvenc") {
-            VideoEncoderBackend::Nvenc
-        } else if self.probe_encoder_usable("hevc_amf") {
-            VideoEncoderBackend::Amf
-        } else {
-            VideoEncoderBackend::Nvenc
+    fn forced_backend() -> Option<VideoEncoderBackend> {
+        match std::env::var("HINOMO_ENCODER_BACKEND")
+            .ok()?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "amf" | "vce" => Some(VideoEncoderBackend::Amf),
+            "nvenc" => Some(VideoEncoderBackend::Nvenc),
+            _ => None,
         }
     }
 
+    fn probe_capabilities(&self, mut backend: Option<VideoEncoderBackend>) -> EncoderCapabilities {
+        let deadline = Instant::now() + ENCODER_PROBE_BUDGET;
+        let mut codecs = Vec::new();
+        for codec in [NvencCodec::Hevc, NvencCodec::H264, NvencCodec::Av1] {
+            for candidate in [VideoEncoderBackend::Nvenc, VideoEncoderBackend::Amf] {
+                if backend.is_some_and(|chosen| chosen != candidate) {
+                    continue;
+                }
+                match self.probe_encoder_until(codec.encoder_for(candidate), deadline) {
+                    Some(true) => {
+                        backend = Some(candidate);
+                        codecs.push(codec);
+                        break;
+                    }
+                    Some(false) => {}
+                    None => {
+                        return EncoderCapabilities {
+                            backend,
+                            supported_codecs: None,
+                        }
+                    }
+                }
+            }
+        }
+        EncoderCapabilities {
+            backend,
+            supported_codecs: Some(codecs),
+        }
+    }
+
+    pub fn encoder_capabilities(&self) -> &EncoderCapabilities {
+        self.encoders
+            .get_or_init(|| self.probe_capabilities(Self::forced_backend()))
+    }
+
+    pub fn detect_encoder_backend(&self) -> VideoEncoderBackend {
+        Self::forced_backend()
+            .or_else(|| self.encoder_capabilities().backend)
+            .unwrap_or_default()
+    }
+
     pub fn detect_supported_codecs(&self, backend: VideoEncoderBackend) -> Vec<NvencCodec> {
-        let supported: Vec<NvencCodec> = [NvencCodec::Hevc, NvencCodec::Av1, NvencCodec::H264]
-            .into_iter()
-            .filter(|codec| self.probe_encoder_usable(codec.encoder_for(backend)))
-            .collect();
-        if supported.is_empty() {
-            vec![NvencCodec::Hevc, NvencCodec::Av1, NvencCodec::H264]
+        let caps = self.encoder_capabilities();
+        if caps.backend.is_none() || caps.backend == Some(backend) {
+            caps.supported_codecs.clone().unwrap_or_default()
         } else {
-            supported
+            self.probe_capabilities(Some(backend))
+                .supported_codecs
+                .unwrap_or_default()
         }
     }
 

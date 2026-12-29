@@ -31,7 +31,7 @@ export function useWorkbenchActions({
     startPreview, finishPreview, showPreview,
   } = preview;
   const {
-    batch, endText, sameAsSource, outputDirectory, checkpointMode, codec, activeStageOrder,
+    batch, endText, sameAsSource, outputDirectory, checkpointMode, codec, supportedCodecs, activeStageOrder,
     subtitleEnabled, sttEngineId, sourceLanguage, targetLanguage, buildSubtitle,
     privateRemote, setRemoteApproval, enabledStages, watermarkEngineId, diffuChunkFrames,
     diffuMaxImgSize, diffuInferenceSteps, mosaicEngineId, ltxStagedPasses, upscaleEngineId,
@@ -131,6 +131,12 @@ export function useWorkbenchActions({
 
   const handleSubmitJob = async () => {
     if (isSubmittingJob || isProbing || promptForInstall("job") || !validatePipeline()) return;
+    const needsHevc = activeStageOrder.length > 1 && checkpointMode === "near_lossless_nvenc";
+    if (activeStageOrder.length && supportedCodecs &&
+        (!supportedCodecs.includes(codec) || (needsHevc && !supportedCodecs.includes("hevc")))) {
+      showToast({ body: t("codecUnavailable"), type: "error", uniqueID: "encoder-unavailable" });
+      return;
+    }
     const paths = batch.length ? batch : [sourcePath.trim()];
     if (paths.some(path => !path || !(sameAsSource ? sourceDirectory(path) : outputDirectory.trim()))) {
       showToast({ body: t("noPath"), type: "error", uniqueID: "job-missing-paths" });

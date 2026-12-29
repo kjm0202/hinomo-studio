@@ -44,7 +44,7 @@ impl CatalogEntry {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineCatalog {
     engines: Vec<CatalogEntry>,

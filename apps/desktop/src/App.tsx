@@ -124,7 +124,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
   };
   const [engines, setEngines] = useState<EngineCatalogItem[]>([]);
   const [enginesLoaded, setEnginesLoaded] = useState(false);
-  const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
+  const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>();
   const [ffmpegProgress, setFfmpegProgress] =
     useState<FfmpegInstallProgressEvent | null>(null);
   const [isInstallingFfmpeg, setIsInstallingFfmpeg] = useState(false);
@@ -257,6 +257,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
       setFfmpegStatus(status);
       if (status.available) setFfmpegError("");
     } catch (error) {
+      setFfmpegStatus(null);
       setFfmpegError(String(error));
     }
   }, []);
@@ -537,6 +538,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
             <WorkbenchPage
               {...operationProps}
               isVisible={route === "workbench"}
+              ffmpegStatus={ffmpegStatus}
               engines={engines}
               enginesLoaded={enginesLoaded}
               jobs={jobs}

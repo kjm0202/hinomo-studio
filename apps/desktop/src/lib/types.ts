@@ -34,9 +34,9 @@ export interface HardwareTierInfo {
   gpu_vendor?: GpuVendor;
   gpu_name?: string | null;
   gpu_arch?: string | null;
-  encoder_backend?: VideoEncoderBackend;
+  encoder_backend?: VideoEncoderBackend | null;
   compute_backend?: string;
-  supported_codecs?: NvencCodec[];
+  supported_codecs?: NvencCodec[] | null;
 }
 
 export type MosaicSensitivity = "low" | "medium" | "high";

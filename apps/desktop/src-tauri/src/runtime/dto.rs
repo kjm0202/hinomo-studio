@@ -109,9 +109,9 @@ pub struct HardwareTierResponse {
     pub gpu_vendor: GpuVendor,
     pub gpu_name: Option<String>,
     pub gpu_arch: Option<String>,
-    pub encoder_backend: VideoEncoderBackend,
+    pub encoder_backend: Option<VideoEncoderBackend>,
     pub compute_backend: String,
-    pub supported_codecs: Vec<NvencCodec>,
+    pub supported_codecs: Option<Vec<NvencCodec>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

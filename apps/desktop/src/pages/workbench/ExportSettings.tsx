@@ -31,7 +31,7 @@ export function ExportSettings({
   const {
     t, activePresetGoal, sameAsSource, checkpointMode, powerAction, onlyIfAllSucceeded, resources,
     persist, outputDirectory, setOutputDirectory, sourcePath, hardwareTierInfo, subtitleEnabled,
-    sttEngineId, codec, setCodec, codecOptions, isAmf, av1Supported, markManualEdit, manualChange,
+    sttEngineId, codec, setCodec, codecOptions, encoder, supportedCodecs, markManualEdit, manualChange,
     selectedEngineIdForStage, activeStageOrder, handleApplyTierPresets, handleBrowseOutputDir,
     applyPreset, lowVram,
   } = output;
@@ -150,16 +150,16 @@ export function ExportSettings({
       <Divider />
 
       <Selector
-        label={t(isAmf ? "codecAmf" : "codec")} labelTooltip={t("codecHint")}
+        label={t(!encoder || !supportedCodecs ? "codecUnverified" : encoder === "amf" ? "codecAmf" : "codec")}
+        labelTooltip={t("codecHint")}
+        isDisabled={supportedCodecs?.length === 0}
+        disabledMessage={t("codecUnavailable")}
         value={codec}
         onChange={(val) => {
-          if (
-            val === "hevc" ||
-            (val === "av1" && av1Supported) ||
-            val === "h264"
-          ) {
+          const selected = codecOptions.find(option => option.value === val && !option.disabled);
+          if (selected) {
             markManualEdit();
-            setCodec(val);
+            setCodec(selected.value);
           }
         }}
         options={codecOptions}
@@ -172,10 +172,10 @@ export function ExportSettings({
       </MetadataList>
 
       <VStack gap={2}>
-        <Selector label={t("checkpoint")} labelTooltip={t(isAmf ? "checkpointHintAmf" : "checkpointHint")} value={checkpointMode}
+        <Selector label={t("checkpoint")} labelTooltip={encoder ? t(encoder === "amf" ? "checkpointHintAmf" : "checkpointHint") : undefined} value={checkpointMode}
           options={[
             { value: "lossless_ffv1", label: t("lossless") },
-            { value: "near_lossless_nvenc", label: t(isAmf ? "nearAmf" : "near") },
+            { value: "near_lossless_nvenc", label: t(!encoder ? "nearGeneric" : encoder === "amf" ? "nearAmf" : "near"), disabled: supportedCodecs != null && !supportedCodecs.includes("hevc") },
           ]}
           onChange={value => persist({
             checkpointMode: value === "near_lossless_nvenc" ? value : "lossless_ffv1",

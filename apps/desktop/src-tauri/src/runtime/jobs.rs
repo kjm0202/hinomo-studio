@@ -415,15 +415,12 @@ impl AppRuntime {
         };
 
         let (progress_tx, progress_rx) = mpsc::unbounded_channel::<JobProgressUpdate>();
-        let _power_guard = self.reserve_job_start()?;
         let options = SubmitOptions {
-            final_encode: has_video.then(|| FinalEncodeConfig {
-                codec: input.codec,
-                backend: self.encoder_backend,
-                media_tools: self.current_media_tools(),
-            }),
+            final_encode: has_video
+                .then(|| FinalEncodeConfig::new(input.codec, self.current_media_tools())),
             progress: Some(progress_tx),
         };
+        let _power_guard = self.reserve_job_start()?;
         let hide_output_parent = recovery.as_ref().is_some_and(|r| r.same_as_source);
         let handle = match (request, recovery) {
             (
@@ -618,17 +615,13 @@ impl AppRuntime {
         };
 
         let (progress_tx, progress_rx) = mpsc::unbounded_channel::<JobProgressUpdate>();
-        let handle = match self.scheduler.resume_job_with_env(
+        let handle = match self.scheduler.resume_job_with_resolver(
             job_id,
             SubmitOptions {
-                final_encode: Some(FinalEncodeConfig {
-                    codec,
-                    backend: self.encoder_backend,
-                    media_tools: self.current_media_tools(),
-                }),
+                final_encode: Some(FinalEncodeConfig::new(codec, self.current_media_tools())),
                 progress: Some(progress_tx),
             },
-            &self.engine_env(),
+            self.engine_resolver(),
         ) {
             Ok(handle) => handle,
             Err(error) => {

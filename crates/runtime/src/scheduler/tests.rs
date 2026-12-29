@@ -87,6 +87,86 @@ fn make_test_scheduler(root: &Path) -> Scheduler {
     .unwrap()
 }
 
+#[tokio::test]
+async fn seedvr2_native_failure_survives_scheduler_cleanup_and_retries_only_once() {
+    use hinomo_core::domain::PrivateMode;
+    let root = tempfile::tempdir().unwrap();
+    let scheduler = make_test_scheduler(root.path());
+    let source = root.path().join("source.mkv");
+    fs::write(&source, b"input").unwrap();
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/sdk");
+    let worker = r#"
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import hinomo_ipc
+session = hinomo_ipc.EngineSession()
+session.receive_run()
+session.emit("ready")
+out = Path.cwd() / "attempt.mkv"
+retry = os.getenv("HINOMO_SEEDVR2_RETRY_2D") == "1"
+with Path(sys.argv[2]).open("a") as log:
+    log.write("2" if retry else "3")
+if not retry or sys.argv[3] == "twice":
+    out.write_bytes(b"partial")
+    Path(".seedvr2-native-active").touch()
+    if sys.argv[3] == "invalid":
+        session.error("INVALID_INPUT", "bad video")
+        sys.exit(1)
+    os._exit(33)
+assert not out.exists()
+out.write_bytes(b"complete")
+session.result(out)
+"#;
+    for (mode, log) in [("recover", "32"), ("twice", "32"), ("invalid", "3")] {
+        let trace = root.path().join(format!("{mode}.txt"));
+        let work = root.path().join(mode);
+        fs::create_dir(&work).unwrap();
+        let request = AttemptRequest {
+            command: EngineCommand {
+                env: Default::default(),
+                program: std::env::var_os("HINOMO_PYTHON")
+                    .unwrap_or_else(|| "python".into())
+                    .into(),
+                args: vec![
+                    "-c".into(),
+                    worker.into(),
+                    sdk.clone().into_os_string(),
+                    trace.clone().into_os_string(),
+                    mode.into(),
+                ],
+            },
+            job_id: mode.into(),
+            stage_id: "upscaling".into(),
+            spec: RunSpec {
+                engine_id: "upscale-seedvr2-3b".into(),
+                attempt: NonZeroU32::MIN,
+                source_media: SourceMedia::new(&source).unwrap(),
+                output_path: "attempt.mkv".into(),
+                clip_range: None,
+                private_mode: PrivateMode(false),
+                params: Map::new(),
+            },
+            work_root: work.clone(),
+            required_vram_mb: 8192,
+            validation: ArtifactValidation::NonEmptyFile,
+        };
+        let report = scheduler
+            .inner
+            .supervisor
+            .execute(request, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(trace).unwrap(), log);
+        let recovered = mode == "recover";
+        assert_eq!(
+            matches!(report.disposition, AttemptDisposition::Completed(_)),
+            recovered
+        );
+        assert_eq!(fs::read_dir(work).unwrap().count(), usize::from(recovered));
+    }
+}
+
 fn dummy_preview_request(source: &Path) -> PreviewSampleRequest {
     PreviewSampleRequest {
         source_media: SourceMedia::new(source).unwrap(),

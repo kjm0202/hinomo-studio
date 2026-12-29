@@ -1,5 +1,5 @@
 import { type SettingsTarget } from "../../lib/engineSettings";
-import type { OperationSnapshot } from "../../lib/types";
+import type { FfmpegStatus, OperationSnapshot } from "../../lib/types";
 import type { SchedulePowerActionInput } from "../../lib/types";
 import { type CSSProperties } from "react";
 import type { EngineCatalogItem, JobSummary, TermDictionary, TranslationProfileView, VideoStage } from "../../lib/types";
@@ -125,6 +125,7 @@ export const ENGINE_LABELS: Record<string, string> = {
 
 export interface WorkbenchPageProps {
   isVisible: boolean;
+  ffmpegStatus: FfmpegStatus | null | undefined;
   operations: OperationSnapshot[];
   cancelling: ReadonlySet<string>;
   onCancelling: (id: string, pending: boolean) => void;

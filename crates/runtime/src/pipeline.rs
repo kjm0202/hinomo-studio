@@ -957,9 +957,9 @@ impl SttEngineParams {
                 "STT engine_id must be stt-kotoba-whisper or stt-whisperx",
             ));
         }
-        if !matches!(self.device.as_str(), "auto" | "cuda" | "cpu") {
+        if !matches!(self.device.as_str(), "auto" | "cuda" | "rocm" | "cpu") {
             return Err(PipelineError::InvalidParams(
-                "STT device must be auto, cuda or cpu",
+                "STT device must be auto, cuda, rocm or cpu",
             ));
         }
         if !matches!(
@@ -1332,6 +1332,21 @@ pub(crate) fn extract_preview_pairs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stt_devices_round_trip_to_both_adapters() {
+        for mut stt in [
+            SttEngineParams::kotoba_whisper(),
+            SttEngineParams::whisperx(),
+        ] {
+            for device in ["auto", "cuda", "rocm", "cpu"] {
+                stt.device = device.into();
+                assert_eq!(stt.to_ipc_params().unwrap()["device"], device);
+            }
+            stt.device = "unknown".into();
+            assert!(stt.to_ipc_params().is_err());
+        }
+    }
 
     #[test]
     fn minor_2_mask_regions_enforce_normalized_fit_bounds() {

@@ -127,22 +127,29 @@ impl Default for NvidiaSmi {
     }
 }
 
+const GPU_TOOL_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn gpu_tool_output(command: &mut tokio::process::Command) -> Option<Vec<u8>> {
+    let output = time::timeout(GPU_TOOL_TIMEOUT, command.kill_on_drop(true).output())
+        .await
+        .ok()?
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
 impl NvidiaSmi {
     async fn query_metric_mb(&self, field: &str) -> Result<u64, RecoveryError> {
-        let output = crate::background_command(&self.executable)
-            .arg(format!("--id={}", self.gpu_index))
-            .args([
-                format!("--query-gpu={field}"),
-                "--format=csv,noheader,nounits".to_string(),
-            ])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|_| RecoveryError::QueryFailed)?;
-        if !output.status.success() {
-            return Err(RecoveryError::QueryFailed);
-        }
-        String::from_utf8_lossy(&output.stdout)
+        let output = gpu_tool_output(
+            crate::background_command(&self.executable)
+                .arg(format!("--id={}", self.gpu_index))
+                .args([
+                    format!("--query-gpu={field}"),
+                    "--format=csv,noheader,nounits".to_string(),
+                ]),
+        )
+        .await
+        .ok_or(RecoveryError::QueryFailed)?;
+        String::from_utf8_lossy(&output)
             .trim()
             .parse()
             .map_err(|_| RecoveryError::QueryFailed)
@@ -160,20 +167,16 @@ impl GpuMonitor for NvidiaSmi {
     }
 
     async fn device_info(&self) -> Option<GpuDeviceInfo> {
-        let output = crate::background_command(&self.executable)
-            .arg(format!("--id={}", self.gpu_index))
-            .args([
-                "--query-gpu=name,memory.total,memory.free",
-                "--format=csv,noheader,nounits",
-            ])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let line = String::from_utf8_lossy(&output.stdout);
+        let output = gpu_tool_output(
+            crate::background_command(&self.executable)
+                .arg(format!("--id={}", self.gpu_index))
+                .args([
+                    "--query-gpu=name,memory.total,memory.free",
+                    "--format=csv,noheader,nounits",
+                ]),
+        )
+        .await?;
+        let line = String::from_utf8_lossy(&output);
         let parts: Vec<&str> = line.trim().split(',').map(str::trim).collect();
         if parts.len() < 3 || parts[0].is_empty() {
             return None;
@@ -376,32 +379,18 @@ impl RocmGpuMonitor {
 
     async fn query_hip_device(&self) -> Option<HipDevice> {
         let exe = self.hip_info.as_deref()?;
-        let output = time::timeout(
-            Duration::from_secs(5),
-            crate::background_command(exe).kill_on_drop(true).output(),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let output = gpu_tool_output(&mut crate::background_command(exe)).await?;
+        let text = String::from_utf8_lossy(&output);
         let devices = parse_hip_info_devices(&text);
         select_preferred_hip_device(&devices).cloned()
     }
 
     async fn query_amd_smi_vram(&self) -> Option<(u64, u64)> {
-        let output = crate::background_command("amd-smi")
-            .args(["static", "--vram", "--json"])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        let output = gpu_tool_output(
+            crate::background_command("amd-smi").args(["static", "--vram", "--json"]),
+        )
+        .await?;
+        let value: serde_json::Value = serde_json::from_slice(&output).ok()?;
         let total = value
             .pointer("/gpu_data/0/vram/size/value")
             .and_then(serde_json::Value::as_u64)?;
@@ -412,10 +401,14 @@ impl RocmGpuMonitor {
     pub async fn probe_device_info(&self) -> Option<GpuDeviceInfo> {
         #[cfg(windows)]
         let (hip, native) = tokio::join!(self.query_hip_device(), async {
-            tokio::task::spawn_blocking(radeon_windows::probe)
-                .await
-                .ok()
-                .flatten()
+            time::timeout(
+                GPU_TOOL_TIMEOUT,
+                tokio::task::spawn_blocking(radeon_windows::probe),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
         });
         #[cfg(not(windows))]
         let (hip, native) = (self.query_hip_device().await, None);
@@ -833,42 +826,25 @@ impl Supervisor {
         cancel: CancellationToken,
         observer: Option<broadcast::Sender<IpcEvent>>,
     ) -> Result<AttemptReport, SupervisorError> {
-        if !matches!(
+        let seedvr2 = matches!(
             request.spec.engine_id.as_str(),
             "upscale-seedvr2-3b" | "upscale-seedvr2-7b"
-        ) {
-            return self.execute_once(request, cancel, observer).await;
-        }
-        let first = self
-            .execute_once(request.clone(), cancel.clone(), observer.clone())
+        );
+        let retry = seedvr2.then(|| request.clone());
+        let (first, native_failed) = self
+            .execute_once(request, cancel.clone(), observer.clone(), seedvr2)
             .await?;
-        // A failed HIP context cannot safely be reused. The marker is armed
-        // only during native ROCm inference, including an abrupt worker exit.
-        let dir = request.work_root.join(&first.attempt_id);
-        let marker = dir.join(".seedvr2-native-active");
-        if cancel.is_cancelled()
-            || !matches!(
-                first.disposition,
-                AttemptDisposition::Failed {
-                    code: EngineErrorCode::EngineCrash | EngineErrorCode::Oom,
-                    ..
-                }
-            )
-            || !marker.is_file()
-            || dir.canonicalize()? != request.work_root.canonicalize()?.join(&first.attempt_id)
-        {
+        let Some(mut retry) = retry.filter(|_| native_failed && !cancel.is_cancelled()) else {
             return Ok(first);
-        }
-        let mut retry = request;
+        };
         retry
             .command
             .env
             .insert("HINOMO_SEEDVR2_RETRY_2D".into(), "1".into());
         // execute_once has joined the old process tree. Use a new attempt
         // directory and the original stage input, never the partial video.
-        let _ = std::fs::remove_file(marker);
-        let _ = std::fs::remove_file(dir.join(&retry.spec.output_path));
-        self.execute_once(retry, cancel, observer).await
+        let (second, _) = self.execute_once(retry, cancel, observer, false).await?;
+        Ok(second)
     }
 
     async fn execute_once(
@@ -876,7 +852,8 @@ impl Supervisor {
         mut request: AttemptRequest,
         cancel: CancellationToken,
         observer: Option<broadcast::Sender<IpcEvent>>,
-    ) -> Result<AttemptReport, SupervisorError> {
+        check_native_failure: bool,
+    ) -> Result<(AttemptReport, bool), SupervisorError> {
         if request.job_id.is_empty()
             || request.stage_id.is_empty()
             || !matches!(
@@ -918,7 +895,7 @@ impl Supervisor {
                 monitor, request.required_vram_mb, catalog_minimum,
                 self.config.recovery_timeout, self.config.recovery_interval,
             ) => result?,
-            _ = cancel.cancelled() => return Ok(cancelled_before_spawn(attempt_id)),
+            _ = cancel.cancelled() => return Ok((cancelled_before_spawn(attempt_id), false)),
         };
         if let (Some(_), Some(index)) = (bundled, hip_index) {
             request
@@ -928,13 +905,13 @@ impl Supervisor {
         }
         let available_before_mb = Some(available);
         if cancel.is_cancelled() {
-            return Ok(cancelled_before_spawn(attempt_id));
+            return Ok((cancelled_before_spawn(attempt_id), false));
         }
         let root = request.work_root.canonicalize()?;
         let mut work = tempfile::Builder::new()
             .prefix(&attempt_id)
             .rand_bytes(0)
-            .tempdir_in(root)?;
+            .tempdir_in(&root)?;
         request.spec.source_media =
             hinomo_core::domain::SourceMedia::new(request.spec.source_media.path().canonicalize()?)
                 .map_err(|_| SupervisorError::InvalidRequest)?;
@@ -1080,6 +1057,25 @@ impl Supervisor {
         } else {
             failed("Stage completion gate rejected the attempt")
         };
+        // The scheduler removes failed workspaces below. Consume the ROCm marker
+        // after the process tree has stopped, while the attempt still exists.
+        let marker = work.path().join(".seedvr2-native-active");
+        let native_failed = check_native_failure
+            && matches!(
+                disposition,
+                AttemptDisposition::Failed {
+                    code: EngineErrorCode::EngineCrash | EngineErrorCode::Oom,
+                    ..
+                }
+            )
+            && marker
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !is_link(&m))
+            && work.path().canonicalize()? == root.join(&attempt_id);
+        if native_failed {
+            let _ = std::fs::remove_file(marker);
+            let _ = std::fs::remove_file(&expected_path);
+        }
         if self.cleanup_failed_attempts
             && !private
             && !matches!(disposition, AttemptDisposition::Completed(_))
@@ -1089,19 +1085,22 @@ impl Supervisor {
                 eprintln!("attempt cleanup failed id={attempt_id}: {error}");
             }
         }
-        Ok(AttemptReport {
-            attempt_id,
-            disposition,
-            events: events.recent.into(),
-            stale_events: events.stale,
-            stderr_tail,
-            stderr_bytes,
-            tree_terminated: true,
-            available_before_mb,
-            oom_backoff: None,
-            started_at,
-            finished_at,
-        })
+        Ok((
+            AttemptReport {
+                attempt_id,
+                disposition,
+                events: events.recent.into(),
+                stale_events: events.stale,
+                stderr_tail,
+                stderr_bytes,
+                tree_terminated: true,
+                available_before_mb,
+                oom_backoff: None,
+                started_at,
+                finished_at,
+            },
+            native_failed,
+        ))
     }
 }
 

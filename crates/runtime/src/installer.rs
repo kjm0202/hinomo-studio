@@ -797,6 +797,7 @@ pub(crate) fn apply_kukkiri_windows_cuda_runtime_dll(venv: &Path) -> Result<bool
     Ok(true)
 }
 
+#[derive(Clone)]
 pub struct EngineInstaller {
     data_root: PathBuf,
     engines_root: PathBuf,
@@ -2913,11 +2914,22 @@ no_deps_packages = [
         });
         assert!(!amd.status(id).unwrap().installed);
         assert!(matches!(
+            amd.resolve_engine_folder(id, EngineFolderKind::Runtime),
+            Err(InstallerError::NotInstalled)
+        ));
+        assert!(matches!(
             amd.resolve_engine_command(id),
             Err(InstallerError::NotInstalled)
         ));
         let rocm = amd.install(id, true, |_| {}).await.unwrap();
         assert_ne!(original.venv_path, rocm.venv_path);
+        let opened = amd
+            .resolve_engine_folder(id, EngineFolderKind::Runtime)
+            .unwrap();
+        assert_eq!(
+            opened.join(VENV_DIR).canonicalize().unwrap(),
+            rocm.venv_path.as_ref().unwrap().canonicalize().unwrap()
+        );
         assert_eq!(
             amd.resolve_engine_command(id).unwrap().program,
             venv_python(rocm.venv_path.as_ref().unwrap())

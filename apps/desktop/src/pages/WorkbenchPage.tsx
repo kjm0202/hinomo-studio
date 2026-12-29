@@ -26,6 +26,7 @@ import { SubtitleSettings } from "./workbench/SubtitleSettings";
 
 export default function WorkbenchPage({
   isVisible,
+  ffmpegStatus,
   operations,
   cancelling,
   onCancelling,
@@ -47,6 +48,7 @@ export default function WorkbenchPage({
 }: WorkbenchPageProps) {
   const draft = useWorkbenchDraft({
     isVisible,
+    ffmpegStatus,
     operations,
     engines,
     translationProfiles,

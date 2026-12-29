@@ -3,6 +3,7 @@ use super::{
     TermDictionaryView, TranslationProfileView,
 };
 use hinomo_core::domain::{SubtitleOutputOptions, TermDictionary, TermEntry, TranslationLocation};
+use hinomo_runtime::installer::ComputeBackend;
 use hinomo_runtime::persistence::StoredTranslationProfile;
 use hinomo_runtime::pipeline::{
     SttEngineParams, SubtitleJobSpec, STT_KOTOBA_WHISPER_ENGINE_ID, STT_WHISPERX_ENGINE_ID,
@@ -232,6 +233,10 @@ impl AppRuntime {
             STT_WHISPERX_ENGINE_ID => SttEngineParams::whisperx(),
             other => return Err(format!("unsupported STT Engine: {other}")),
         };
+        if matches!(self.compute_backend(), ComputeBackend::Rocm { .. }) {
+            // Let the adapters route CTranslate2 to CPU before loading a CUDA model.
+            stt_params.device = "rocm".into();
+        }
         stt_params.language = input.source_language.trim().to_owned();
         stt_params.dry_run_stt = input.dry_run_stt;
         stt_params.validate().map_err(|error| error.to_string())?;

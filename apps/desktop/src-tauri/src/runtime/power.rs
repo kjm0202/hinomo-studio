@@ -112,15 +112,13 @@ pub(super) enum PowerState {
 
 impl AppRuntime {
     pub async fn get_system_resources(&self) -> SystemResourcesResponse {
-        let (gpu, ram) = tokio::join!(
-            self.detect_hardware_tier(),
-            tokio::task::spawn_blocking(ram_bytes)
-        );
+        let ((_, gpu), ram) =
+            tokio::join!(self.gpu_reading(), tokio::task::spawn_blocking(ram_bytes));
         SystemResourcesResponse {
-            detected: gpu.detected,
-            tier: gpu.tier,
-            total_vram_mb: gpu.total_vram_mb,
-            available_vram_mb: gpu.available_vram_mb,
+            detected: gpu.is_some(),
+            tier: gpu.map_or(HardwareTier::Below8Gb, |g| g.tier),
+            total_vram_mb: gpu.map_or(0, |g| g.total_vram_mb),
+            available_vram_mb: gpu.map_or(0, |g| g.available_vram_mb),
             total_ram_gb: ram.ok().flatten().unwrap_or_default().div_ceil(1 << 30),
         }
     }

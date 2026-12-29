@@ -376,9 +376,14 @@ async fn submit_job(
     state: State<'_, Arc<AppRuntime>>,
     request: SubmitJobInput,
 ) -> Result<JobSummary, String> {
-    state.submit_job(request, move |event| {
-        let _ = app.emit("job-progress", event);
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        runtime.submit_job(request, move |event| {
+            let _ = app.emit("job-progress", event);
+        })
     })
+    .await
+    .map_err(|_| "job submission task failed".to_string())?
 }
 
 #[tauri::command]

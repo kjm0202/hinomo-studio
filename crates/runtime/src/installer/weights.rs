@@ -672,7 +672,7 @@ impl EngineInstaller {
         }
         let path = match target {
             EngineFolderKind::Runtime => {
-                let directory = self.envs_root().join(engine_id);
+                let directory = self.engine_dir(entry);
                 if !directory.try_exists()? {
                     return Err(InstallerError::NotInstalled);
                 }

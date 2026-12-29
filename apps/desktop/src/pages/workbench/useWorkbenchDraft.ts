@@ -1,6 +1,6 @@
 import { useTranslation } from "../../lib/language";
 import { clampTimecode, clipTime, parseTimecode, formatTimecode } from "../../lib/timecode";
-import { gfx1030TspanTile, painterPreset, recommendPreset, type PresetGoal } from "../../lib/hardwarePresets";
+import { painterPreset, recommendPreset, type PresetGoal } from "../../lib/hardwarePresets";
 import { readPreferences, outputDirectoryBinding, updatePreferences, saveMaskPreset, deleteMaskPreset } from "../../lib/preferences";
 import { approvedFor, httpsOrigin, type RemoteApproval } from "../../lib/remoteApproval";
 import { detectionDefaults, detectionInput } from "../../lib/watermarkDetection";
@@ -21,10 +21,10 @@ import { DEFAULT_STAGE_ORDER, ENGINE_LABELS, type WorkbenchPageProps } from "./t
 import { isValidFourNPlusOne, pipelineError } from "./selectors";
 
 export function useWorkbenchDraft({
-  isVisible, operations, engines, translationProfiles, termDictionaries, privateMode,
+  isVisible, ffmpegStatus, operations, engines, translationProfiles, termDictionaries, privateMode,
   onAppendActivity,
 }: Pick<WorkbenchPageProps,
-  "isVisible" | "operations" | "engines" | "translationProfiles" | "termDictionaries" |
+  "isVisible" | "ffmpegStatus" | "operations" | "engines" | "translationProfiles" | "termDictionaries" |
   "privateMode" | "onAppendActivity"
 >) {
   const showToast = useToast();
@@ -198,21 +198,20 @@ export function useWorkbenchDraft({
   const [showAdvancedPanel, setShowAdvancedPanel] = useState(false);
   const hasManualPresetEditsRef = useRef(false);
 
-  const isAmf = hardwareTierInfo?.encoder_backend === "amf";
-  const av1Supported =
-    !hardwareTierInfo?.supported_codecs ||
-    hardwareTierInfo.supported_codecs.includes("av1");
-  const codecOptions = useMemo(
-    () => [
-      { label: t(isAmf ? "codecHevcAmf" : "codecHevc"), value: "hevc" },
-      {
-        label: `${t(isAmf ? "codecAv1Amf" : "codecAv1")}${av1Supported ? "" : ` ${t("codecAv1Unsupported")}`}`,
-        value: "av1",
-      },
-      { label: t(isAmf ? "codecH264Amf" : "codecH264"), value: "h264" },
-    ],
-    [t, isAmf, av1Supported]
-  );
+  const encoder = hardwareTierInfo?.encoder_backend;
+  const supportedCodecs = hardwareTierInfo?.supported_codecs;
+  const codecOptions = useMemo(() => {
+    const option = (value: NvencCodec, name: string, nvenc: string, amf: string) => {
+      const label = encoder === "amf" ? amf : encoder === "nvenc" ? nvenc : name;
+      const disabled = supportedCodecs != null && !supportedCodecs.includes(value);
+      return { value, label: disabled ? label + " " + t("codecUnsupported") : label, disabled };
+    };
+    return [
+      option("hevc", "H.265 / HEVC", t("codecHevc"), t("codecHevcAmf")),
+      option("av1", "AV1", t("codecAv1"), t("codecAv1Amf")),
+      option("h264", "H.264 / AVC", t("codecH264"), t("codecH264Amf")),
+    ];
+  }, [t, encoder, supportedCodecs]);
 
   const sensitivityOptions = useMemo(
     () => [
@@ -372,7 +371,7 @@ export function useWorkbenchDraft({
           setTspanScale(tspanPreset.scale);
         }
         if (typeof tspanPreset.tile_size === "number") {
-          setTspanTileSize(gfx1030TspanTile(info) ?? tspanPreset.tile_size);
+          setTspanTileSize(tspanPreset.tile_size);
         }
         if (typeof tspanPreset.tile_overlap === "number") {
           setTspanTileOverlap(tspanPreset.tile_overlap);
@@ -421,14 +420,30 @@ export function useWorkbenchDraft({
     [mosaicEngineId, upscaleEngineId, watermarkEngineId]
   );
 
-  // Detect once on mount so switching stage engines does not re-query GPU telemetry.
+  // A new status object also covers a reinstall at the same path. Refresh the
+  // encoder without overwriting the user's engine choices or tuning.
+  const appliedInitialTier = useRef(false);
   useEffect(() => {
+    if (ffmpegStatus === undefined) return;
     let active = true;
+    setHardwareTierInfo(prev => prev && { ...prev, encoder_backend: null, supported_codecs: null });
+    void getSystemResources().then(info => {
+      if (active) setResources(current => info.detected || !current?.detected ? info : current);
+    }).catch(() => {
+      // Keep the previous reading or use the normal undetected preset row.
+    });
     void detectHardwareTier()
       .then((info) => {
         if (!active) return;
-        setHardwareTierInfo(info);
-        if (!hasManualPresetEditsRef.current) {
+        const supported = ffmpegStatus?.available ? info.supported_codecs : null;
+        setHardwareTierInfo(ffmpegStatus?.available ? info : {
+          ...info, encoder_backend: null, supported_codecs: null,
+        });
+        if (supported?.length) {
+          setCodec(current => supported.includes(current) ? current : supported[0]);
+        }
+        if (!appliedInitialTier.current && !hasManualPresetEditsRef.current) {
+          appliedInitialTier.current = info.detected;
           applyTierPresetsWithEngines(info, {
             watermark: "watermark-lama",
             mosaic: "mosaic-kukkiri-kiyo-v4",
@@ -442,7 +457,7 @@ export function useWorkbenchDraft({
     return () => {
       active = false;
     };
-  }, [applyTierPresetsWithEngines]);
+  }, [applyTierPresetsWithEngines, ffmpegStatus]);
 
   const enginesById = useMemo(() => {
     const map = new Map<string, EngineCatalogItem>();
@@ -668,10 +683,6 @@ export function useWorkbenchDraft({
   }, [handleProbe]);
 
   useEffect(() => {
-    void getSystemResources().then(setResources).catch(() => setResources(null));
-  }, []);
-
-  useEffect(() => {
     if (!mediaInfo || !sourcePath || (currentFrame.current === frameTimestampMs && !frameRequest)) return;
     let active = true;
     const timer = setTimeout(async () => {
@@ -717,14 +728,14 @@ export function useWorkbenchDraft({
     setActivePresetGoal(goal);
     const preset = recommendPreset(resources ?? {
       detected: false, tier: "below8_gb", total_vram_mb: 0, available_vram_mb: 0, total_ram_gb: 0,
-    }, goal, hardwareTierInfo);
+    }, goal);
     setPainterEdits(null);
     setPainterCrop(null);
     setWatermarkEngineId(preset.watermark);
     setUpscaleEngineId(preset.upscale);
     setTspanTileSize(preset.tile);
-    setSeedEncodeTile(Math.min(512, preset.tile));
-    setSeedDecodeTile(Math.min(512, preset.tile));
+    setSeedEncodeTile(preset.tile);
+    setSeedDecodeTile(preset.tile);
     setSeedBatchSize(preset.batch);
     setSeedBlocksToSwap(preset.blocks);
     setTspanScale(2);
@@ -938,7 +949,7 @@ export function useWorkbenchDraft({
     output: {
       t, activePresetGoal, sameAsSource, checkpointMode, powerAction, onlyIfAllSucceeded, resources,
       persist, outputDirectory, setOutputDirectory, sourcePath, hardwareTierInfo, subtitleEnabled,
-      sttEngineId, codec, setCodec, codecOptions, isAmf, av1Supported, markManualEdit, manualChange,
+      sttEngineId, codec, setCodec, codecOptions, encoder, supportedCodecs, markManualEdit, manualChange,
       selectedEngineIdForStage, activeStageOrder, handleApplyTierPresets, handleBrowseOutputDir,
       applyPreset, lowVram,
     },
@@ -965,7 +976,7 @@ export function useWorkbenchDraft({
       },
     },
     submission: {
-      batch, endText, sameAsSource, outputDirectory, checkpointMode, codec, activeStageOrder,
+      batch, endText, sameAsSource, outputDirectory, checkpointMode, codec, supportedCodecs, activeStageOrder,
       subtitleEnabled, sttEngineId, sourceLanguage, targetLanguage, buildSubtitle,
       privateRemote, setRemoteApproval, enabledStages, watermarkEngineId, diffuChunkFrames,
       diffuMaxImgSize, diffuInferenceSteps, mosaicEngineId, ltxStagedPasses, upscaleEngineId,
