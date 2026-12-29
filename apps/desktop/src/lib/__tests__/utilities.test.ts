@@ -118,6 +118,17 @@ test("Hardware matrix uses total VRAM, RAM, goal and detection", () => {
   assert.equal(pick({ total_vram_mb: 15360, total_ram_gb: 30 }), "upscale-seedvr2-3b");
   assert.equal(pick({ total_ram_gb: 29 }), "upscale-seedvr2-3b");
   const gpu = { ...system, total_vram_mb: 16303, available_vram_mb: 4096, total_ram_gb: 31 };
+  const amd = { ...gpu, compute_backend: "rocm", gpu_arch: "gfx1030", tier_key: "gb16",
+    tier_label: "16 GB", recommended_params: {} };
+  assert.equal(recommendPreset(gpu, "fast", amd).tile, 512);
+  assert.equal(recommendPreset(gpu, "fast", amd).mosaic, "mosaic-kukkiri-kiyo-v4");
+  const realtime = recommendPreset(gpu, "balanced", { ...amd, available_vram_mb: 8192 });
+  assert.equal(realtime.tile, 1280);
+  assert.equal(realtime.mosaic, "mosaic-kukkiri-kiyo-v4");
+  assert.equal(realtime.watermark, "watermark-propainterx");
+  assert.equal(realtime.upscale, "upscale-tspan");
+  assert.equal(recommendPreset(gpu, "max_quality", amd).upscale, "upscale-seedvr2-3b");
+  assert.equal(recommendPreset(gpu, "max_quality", amd).mosaic, "mosaic-kukkiri-kiyo-ltx-v12");
   const maximum = recommendPreset(gpu, "max_quality");
   assert.equal(maximum.upscale, "upscale-seedvr2-3b");
   assert.equal(maximum.mosaic, "mosaic-kukkiri-kiyo-ltx-v12");
@@ -138,7 +149,7 @@ test("Hardware matrix uses total VRAM, RAM, goal and detection", () => {
     const preset = recommendPreset({ ...system, total_vram_mb: vram, available_vram_mb: available, total_ram_gb: ram }, "max_quality");
     assert.equal(preset.upscale, expected);
     assert.equal(preset.mosaic, "mosaic-kukkiri-kiyo-ltx-v12");
-    for (const id of [preset.mosaic, preset.upscale, preset.watermark]) assert.ok(minimum(id) <= available);
+    for (const id of [preset.mosaic, preset.upscale, preset.watermark]) assert.ok(id && minimum(id) <= available);
   }
   const unknown = { ...system, detected: false };
   const goals = ["fast", "balanced", "max_quality"] as const;

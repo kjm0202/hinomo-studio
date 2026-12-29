@@ -507,3 +507,80 @@ assert mod._prepare_nvdec_input(DummySession(cancelled=True), mkv_path, cancelle
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn rocm_and_medium_sensitivity_are_supported_without_pynvvideocodec() {
+    if !video_dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = make_source(root.path(), 4);
+    let entry = repository_path("engines/mosaic-kukkiri-kiyo-v4/entrypoint.py");
+    let script = r#"
+import importlib.util, io, sys, threading, types
+entry_path, src_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+spec = importlib.util.spec_from_file_location("kukkiri_v4_rocm", entry_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+captured = []
+class FakeProc:
+    returncode = 0
+    def __init__(self, cmd, **_kw):
+        captured.append(list(cmd))
+        self.stdout = io.StringIO("skipped: already uncensored or restored.\n")
+    def poll(self): return 0
+    def wait(self, timeout=None): return 0
+
+class DummySession:
+    def __init__(self):
+        self.cancelled = threading.Event()
+    def progress(self, *_a): pass
+    def emit(self, *_a): pass
+
+import av
+fake_torch = types.SimpleNamespace(
+    version=types.SimpleNamespace(hip="7.17"),
+    cuda=types.SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None),
+)
+orig_find = mod.importlib.util.find_spec
+orig_popen = mod.subprocess.Popen
+orig_torch = sys.modules.get("torch")
+mod.importlib.util.find_spec = lambda name: None if name == "PyNvVideoCodec" else (object() if name == "kukkiri" else orig_find(name))
+mod.subprocess.Popen = FakeProc
+sys.modules["torch"] = fake_torch
+try:
+    req = mod.parse_request({"source_media": src_path, "output_path": out_path, "params": {"device": "rocm", "sensitivity": "medium"}})
+    try:
+        mod.run_kukkiri_cli(DummySession(), req, (av, None, None))
+        raise AssertionError("expected simulated skip")
+    except mod.EngineFailure as exc:
+        assert exc.code == "INVALID_INPUT", (exc.code, str(exc))
+    cmd = captured[0]
+    assert cmd[cmd.index("--sensitivity") + 1] == "normal", cmd
+    assert "-m" in cmd and cmd[cmd.index("-m") + 1] == "kukkiri", cmd
+finally:
+    mod.importlib.util.find_spec = orig_find
+    mod.subprocess.Popen = orig_popen
+    if orig_torch is None:
+        sys.modules.pop("torch", None)
+    else:
+        sys.modules["torch"] = orig_torch
+"#;
+    let output = Command::new(python())
+        .args([
+            "-c",
+            script,
+            entry.to_str().unwrap(),
+            source.to_str().unwrap(),
+            root.path().join("out.mkv").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "rocm/sensitivity test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

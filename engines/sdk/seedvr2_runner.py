@@ -4,9 +4,13 @@ import hashlib
 import json
 import math
 import os
+import statistics
+import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 import hinomo_device
@@ -140,7 +144,7 @@ def load_modules():
     return av, cv2, numpy
 
 
-def resolve_default_model_dir(engine_id):
+def _data_root():
     override = os.environ.get("HINOMO_DATA_DIR")
     if override:
         base = Path(override)
@@ -152,7 +156,11 @@ def resolve_default_model_dir(engine_id):
             base = Path(xdg) / "hinomo-studio"
         else:
             base = Path.home() / ".local" / "share" / "hinomo-studio"
-    return base / "models" / engine_id
+    return base
+
+
+def resolve_default_model_dir(engine_id):
+    return _data_root() / "models" / engine_id
 
 
 def apply_lab_color_correction(reference_rgb, target_rgb, cv2, numpy):
@@ -296,6 +304,216 @@ def prepare_seedvr2(session, variant, request):
     return root, dit
 
 
+def _conv3d_as_2d(layer, x, weight, bias):
+    """Fold each temporal window into channels, preserving the full 3D kernel."""
+    import torch.nn.functional as functional
+
+    depth, height, width = layer.padding
+    step, *stride = layer.stride
+    dt, *dilation = layer.dilation
+    if depth:
+        x = functional.pad(x, (0, 0, 0, 0, depth, depth))
+    extent = (weight.size(2) - 1) * dt + 1
+    windows = x.unfold(2, extent, step)[..., ::dt]
+    n, c, t, h, w, k = windows.shape
+    images = windows.permute(0, 2, 1, 5, 3, 4).reshape(n * t, c * k, h, w)
+    out = functional.conv2d(images, weight.flatten(1, 2), bias, stride,
+                            (height, width), dilation, layer.groups)
+    return out.unflatten(0, (n, t)).transpose(1, 2).contiguous()
+
+
+_NAIVE_FWD = "MIOPEN_DEBUG_CONV_DIRECT_NAIVE_CONV_FWD"
+
+
+def _benchmark_convolutions(dtype_name):
+    """Child process only. No model, video, or parent IPC handles required."""
+    import torch
+
+    dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16}[dtype_name]
+    with torch.inference_mode():
+        # Small NCDHW slice of a causal VAE tile. Exact power-of-two weights
+        # give a known answer at every output time, including temporal edges.
+        x = torch.arange(7, device="cuda", dtype=dtype).view(1, 1, 7, 1, 1)
+        x = x.expand(1, 128, 7, 98, 98).contiguous()
+        conv = torch.nn.Conv3d(128, 128, 3, bias=False, device="cuda", dtype=dtype)
+        conv.weight.fill_(1 / 4096)
+        expected = torch.arange(1, 6, device="cuda", dtype=dtype).view(1, 1, 5, 1, 1) * (27 / 32)
+        times = {}
+        for name, op in (("2d", lambda: _conv3d_as_2d(conv, x, conv.weight, None)),
+                         ("3d", lambda: conv(x))):
+            result = op()
+            if result.shape != (1, 128, 5, 96, 96) or not torch.allclose(
+                    result, expected.expand_as(result), rtol=0.01, atol=0.002):
+                continue
+            del result
+            op()
+            torch.cuda.synchronize()
+            samples = []
+            for _ in range(5):
+                start = time.perf_counter()
+                op()
+                torch.cuda.synchronize()
+                samples.append((time.perf_counter() - start) * 1000)
+            times[name] = round(statistics.median(samples), 4)
+        print(json.dumps(times), flush=True)
+
+
+def _probe_convolutions(session, dtype, disable_naive):
+    # A HIP launch failure can poison the context. Never benchmark in the worker
+    # that will subsequently load the user's model.
+    env = os.environ.copy()
+    if disable_naive:
+        env[_NAIVE_FWD] = "0"
+    try:
+        with subprocess.Popen(
+            [sys.executable, "-B", str(Path(__file__).resolve()), "--probe-conv", dtype],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as child:
+            deadline = time.monotonic() + 30
+            try:
+                while not session.cancelled.is_set() and time.monotonic() < deadline:
+                    try:
+                        output, _ = child.communicate(timeout=0.4)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    if child.returncode == 0 and output.strip():
+                        times = json.loads(output.strip().splitlines()[-1])
+                        if isinstance(times, dict):
+                            return {k: v for k, v in times.items() if k in ("2d", "3d")
+                                    and type(v) in (int, float) and math.isfinite(v) and v > 0}
+                    break
+            finally:
+                if child.poll() is None:
+                    child.kill()
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _driver_stamp():
+    if sys.platform == "win32":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\DirectX") as dx:
+                versions = []
+                for i in range(winreg.QueryInfoKey(dx)[0]):
+                    with winreg.OpenKey(dx, winreg.EnumKey(dx, i)) as adapter:
+                        try:
+                            if winreg.QueryValueEx(adapter, "VendorId")[0] == 0x1002:
+                                versions.append(winreg.QueryValueEx(adapter, "DriverVersion")[0])
+                        except OSError:
+                            continue
+                if versions:
+                    return sorted(versions)
+        except OSError:
+            pass
+    else:
+        try:
+            return Path("/sys/module/amdgpu/version").read_text().strip()
+        except OSError:
+            pass
+    import platform
+    return platform.release()
+
+
+def _conv_cache_path(torch, dtype):
+    props = torch.cuda.get_device_properties(0)
+    key = [1, sys.platform, props.name, getattr(props, "gcnArchName", ""), props.total_memory,
+           _driver_stamp(), torch.__version__, torch.version.hip, dtype, os.getenv(_NAIVE_FWD)]
+    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24]
+    return _data_root() / "state" / f"seedvr2-conv-{digest}.json"
+
+
+def _save_convolutions(path, choice):
+    try:
+        checked_path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            tmp = Path(staging) / "choice.json"
+            tmp.write_text(json.dumps(choice), encoding="utf8")
+            os.replace(tmp, path)
+    except (OSError, EngineFailure):
+        return False
+    return True
+
+
+def _select_convolutions(torch, session, dtype, private, gfx1030, total):
+    path = _conv_cache_path(torch, dtype)
+    try:
+        cached = json.loads(checked_path(path).read_text(encoding="utf8"))
+        if (isinstance(cached, dict) and cached.get("mode") in ("2d", "3d")
+                and type(cached.get("disable_naive")) is bool
+                and (not gfx1030 or cached["disable_naive"])):
+            return cached, "cached"
+    except (OSError, ValueError, EngineFailure):
+        pass
+
+    # Never exercise the known Windows gfx1030 timeout path on a display GPU.
+    disabled = gfx1030 or os.getenv(_NAIVE_FWD, "").lower() in ("0", "false", "off", "no")
+    session.progress(0, total, "SeedVR2: benchmarking ROCm 2D / 3D convolution")
+    times = _probe_convolutions(session, dtype, disabled)
+    if "3d" not in times and not disabled and not session.cancelled.is_set():
+        disabled = True
+        session.progress(0, total, "SeedVR2: retrying without MIOpen naive forward")
+        times = _probe_convolutions(session, dtype, True)
+    if not times:
+        # A transient timeout or low memory must not permanently select a mode.
+        return {"mode": "2d", "disable_naive": disabled}, "fallback"
+    # Prefer native when the difference is within timing noise.
+    folded = "3d" not in times or ("2d" in times and times["2d"] < 0.9 * times["3d"])
+    choice = {"mode": "2d" if folded else "3d", "disable_naive": disabled,
+              "dtype": dtype, "median_ms": times}
+    if not private and not session.cancelled.is_set():
+        _save_convolutions(path, choice)
+    return choice, "measured"
+
+
+@contextmanager
+def _native_inference_marker(request, enabled):
+    if not enabled:
+        yield
+        return
+    marker = request["output"].parent / ".seedvr2-native-active"
+    marker.touch(exist_ok=False)
+    try:
+        yield
+    except Exception as error:
+        # Leave the marker for the supervisor on a GPU fault or OOM. Decode,
+        # model/argument and output errors must not poison the device profile.
+        detail = str(error).lower()
+        if not is_out_of_memory(error) and not any(token in detail for token in (
+            "hip error", "hiperror", "cuda error", "miopen", "rocblas", "conv3d",
+            "unspecified launch failure", "illegal memory access", "3d convolution",
+        )):
+            marker.unlink(missing_ok=True)
+        raise
+    else:
+        marker.unlink(missing_ok=True)
+
+
+@contextmanager
+def _seedvr2_convolutions(torch, enabled):
+    # The engine is an isolated single-inference process. Limit the workaround
+    # to this call and leave CPU, non-zero padding modes and other devices alone.
+    if not enabled:
+        yield
+        return
+    conv = torch.nn.Conv3d
+    original = conv._conv_forward
+
+    def forward(layer, x, weight, bias):
+        if x.is_cuda and x.ndim == 5 and layer.padding_mode == "zeros" and isinstance(layer.padding, tuple):
+            return _conv3d_as_2d(layer, x, weight, bias)
+        return original(layer, x, weight, bias)
+
+    conv._conv_forward = forward
+    try:
+        yield
+    finally:
+        conv._conv_forward = original
+
+
 def build_seedvr2_batch_upscaler(request, modules, model):
     _, cv2, numpy = modules
     model_dir, dit = model
@@ -303,6 +521,10 @@ def build_seedvr2_batch_upscaler(request, modules, model):
     sys.path.insert(0, str(script.parent))
     try:
         import torch
+        # NumZ otherwise switches to cudaMallocAsync after torch loaded the
+        # native HIP allocator. The mismatch crashes c10_hip.dll on Windows.
+        if sys.platform == "win32" and hinomo_device.is_rocm(torch):
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "backend:native")
         import inference_cli
         if Path(inference_cli.__file__).resolve() != script:
             raise EngineFailure("UNSUPPORTED", "unexpected SeedVR2 module")
@@ -347,19 +569,58 @@ def build_seedvr2_batch_upscaler(request, modules, model):
         sys.argv = original_argv
 
     cache = {}
+    # NumZ probes BF16 with a tiny matmul. That succeeds on gfx1030 even
+    # though the VAE's BF16 Conv3d can fail. Precision here controls compute,
+    # independently of how the DiT weights are stored on disk.
+    gfx1030 = (rocm_runtime and sys.platform == "win32"
+               and getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] == "gfx1030")
+    if gfx1030 and precision_choice == "fp16" and "3b" in dit:
+        ctx = inference_cli.setup_generation_context(
+            dit_device="cuda:0", vae_device="cuda:0",
+            dit_offload_device="cpu", vae_offload_device="cpu", tensor_offload_device="cpu",
+        )
+        ctx["compute_dtype"] = torch.float16
+        cache["ctx"] = ctx
+
+    use_folded = None
 
     def upscale_batch(frames, session):
+        nonlocal use_folded
+        if use_folded is None and rocm_runtime:
+            total = request["frame_total"]
+            compat = sys.modules.get("src.optimization.compatibility")
+            dtype = cache.get("ctx", {}).get("compute_dtype", getattr(compat, "COMPUTE_DTYPE", torch.float16))
+            dtype = str(dtype).split(".")[-1]
+            if os.getenv("HINOMO_SEEDVR2_RETRY_2D") == "1":
+                choice = {"mode": "2d", "disable_naive": True, "dtype": dtype,
+                          "reason": "native_inference_failed"}
+                origin = "retry after 3D failure"
+                if not request["private_mode"]:
+                    # Capture the key before changing the MIOpen environment.
+                    request["_confirmed_fallback"] = (_conv_cache_path(torch, dtype), choice)
+            else:
+                choice, origin = _select_convolutions(
+                    torch, session, dtype, request["private_mode"], gfx1030, total)
+            if session.cancelled.is_set():
+                return None
+            use_folded = choice["mode"] == "2d"
+            if choice["disable_naive"]:
+                os.environ[_NAIVE_FWD] = "0"
+            solver = "naive off" if choice["disable_naive"] else "default solvers"
+            session.progress(0, total, f"SeedVR2 ROCm: {choice['mode'].upper()}, {solver} ({origin})")
         height, width = frames[0].shape[:2]
         target = (width * request["scale"], height * request["scale"])
         args.resolution = min(target)
         pixels = torch.from_numpy(numpy.stack(frames)).float().div_(255)
         # The CLI's file entry point downloads weights and re-encodes video.
-        result = inference_cli._single_gpu_direct_processing(pixels, args, "0", cache)
-        if session.cancelled.is_set():
-            return None
-        if result.shape[0] != len(frames):
-            raise EngineFailure("ENGINE_CRASH", "SeedVR2 returned an unexpected frame count")
-        rgb = result.float().clamp(0, 1).mul(255).round().byte().cpu().numpy()
+        with _native_inference_marker(request, rocm_runtime and not use_folded), \
+                _seedvr2_convolutions(torch, use_folded):
+            result = inference_cli._single_gpu_direct_processing(pixels, args, "0", cache)
+            if session.cancelled.is_set():
+                return None
+            if result.shape[0] != len(frames):
+                raise EngineFailure("ENGINE_CRASH", "SeedVR2 returned an unexpected frame count")
+            rgb = result.float().clamp(0, 1).mul(255).round().byte().cpu().numpy()
         return [cv2.resize(frame, target) if frame.shape[:2] != target[::-1] else frame for frame in rgb]
 
     return upscale_batch
@@ -407,7 +668,7 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
             f"loading {engine_id} (batch={batch_size})",
         )
 
-        upscale_batch = upscaler_factory()
+        upscale_batch = upscaler_factory(total)
         in_width, in_height = stream.codec_context.width, stream.codec_context.height
         out_width, out_height = in_width * scale, in_height * scale
         if codec == "libx264":
@@ -495,9 +756,11 @@ def run(session, engine_id, request, prepare, build):
     modules = load_modules()
     _, cv2, numpy = modules
     if request["dry_run"]:
-        factory = lambda: build_dry_run_batch_upscaler(request, cv2, numpy)
+        factory = lambda total: build_dry_run_batch_upscaler(request, cv2, numpy)
     else:
-        factory = lambda: build(request, modules, model)
+        def factory(total):
+            request["frame_total"] = total
+            return build(request, modules, model)
     finished = False
     try:
         finished = encode_frames(session, engine_id, request, modules, factory)
@@ -507,6 +770,9 @@ def run(session, engine_id, request, prepare, build):
     if not finished:
         session.emit("cancelled")
         return 0
+    if "_confirmed_fallback" in request and not session.cancelled.is_set():
+        if not _save_convolutions(*request["_confirmed_fallback"]):
+            session.emit("warning", message="SeedVR2 completed in 2D but could not save the GPU setting")
     session.result(request["output"])
     return 0
 
@@ -545,3 +811,7 @@ def main(hinomo_ipc, variant, defaults):
         lambda session, request: prepare_seedvr2(session, variant, request),
         build_seedvr2_batch_upscaler,
     )
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--probe-conv":
+    _benchmark_convolutions(sys.argv[2])

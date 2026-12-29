@@ -290,6 +290,61 @@ async fn rejects_non_4n_plus_1_batch_size_and_invalid_params() {
 }
 
 #[tokio::test]
+async fn native_worker_exit_restarts_once_in_a_clean_directory() {
+    if !video_dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = make_source(root.path(), 5);
+    let mut req = request(
+        "upscale-seedvr2-3b",
+        root.path(),
+        &source,
+        "retry.mkv",
+        None,
+        dry_run_params(2, 5),
+    );
+    let launcher = r#"
+import os, runpy, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parents[1] / 'sdk'))
+import hinomo_ipc, seedvr2_runner
+out = Path.cwd() / 'retry.mkv'
+if os.getenv('HINOMO_SEEDVR2_RETRY_2D') != '1':
+    with seedvr2_runner._native_inference_marker({'output': out}, True):
+        out.write_bytes(b'partial')
+        os._exit(33)
+assert not out.exists()
+runpy.run_path(sys.argv[1], run_name='__main__')
+"#;
+    req.command
+        .args
+        .splice(0..0, ["-c".into(), launcher.into()]);
+    let report = supervisor()
+        .execute(req, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.disposition,
+        AttemptDisposition::Completed(_)
+    ));
+    assert!(!contains_file(root.path(), ".seedvr2-native-active"));
+    let workers: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(workers.len(), 2);
+    assert_eq!(
+        workers
+            .iter()
+            .filter(|dir| dir.join("retry.mkv").exists())
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn dry_run_upscale_3b_and_7b_write_exact_2x_and_4x_outputs() {
     if !video_dependencies_available() {
         return;

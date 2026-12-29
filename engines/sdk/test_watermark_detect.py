@@ -213,12 +213,77 @@ class ProPainterAdapterTests(unittest.TestCase):
         hashes = {name: hashlib.sha256(b"fixture").hexdigest() for name in engine.WEIGHTS}
         self.enterContext(patch.object(engine, "WEIGHTS", hashes))
 
-    def test_diffueraser_rejects_executable_models_without_importing_them(self):
+    def _diffueraser_adapter(self):
         path = self.path.parents[1] / "watermark-diffueraser" / "entrypoint.py"
         spec = importlib.util.spec_from_file_location("diffueraser", path)
         adapter = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {"hinomo_ipc": Mock()}), patch.object(sys, "path", sys.path.copy()):
             spec.loader.exec_module(adapter)
+        return adapter
+
+    def test_diffueraser_selects_fp16_only_when_default_weights_are_absent(self):
+        adapter = self._diffueraser_adapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp)
+            with self.assertRaisesRegex(adapter.EngineFailure, "model_index.json"):
+                adapter.validate_model_folder(model)
+            (model / "model_index.json").write_text("{}")
+            unet = model / "unet"
+            unet.mkdir()
+            self.assertEqual(adapter.pipeline_weight_options(model), {})
+            (unet / "diffusion_pytorch_model.fp16.safetensors").touch()
+            self.assertEqual(adapter.pipeline_weight_options(model), {"variant": "fp16"})
+            (unet / "diffusion_pytorch_model.safetensors").touch()
+            self.assertEqual(adapter.pipeline_weight_options(model), {})
+
+    def test_sd_inpaint_preserves_shape_and_bounds(self):
+        adapter = self._diffueraser_adapter()
+        self.assertEqual(adapter.sd_inpaint_size(160, 112, 512), (320, 224))
+        self.assertEqual(adapter.sd_inpaint_size(400, 800, 512), (256, 512))
+        self.assertEqual(adapter.sd_inpaint_size(1919, 1080, 256), (256, 144))
+        self.assertEqual(adapter.sd_inpaint_size(3, 2, 512), (64, 64))
+
+    def test_filtered_inpaint_keeps_original_pixels_and_warns_once(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        adapter = self._diffueraser_adapter()
+        torch = Mock(inference_mode=nullcontext)
+        session = Mock()
+        pipe = Mock()
+        pipe.to.return_value = pipe
+        pipe.return_value = SimpleNamespace(nsfw_content_detected=[True], images=[])
+        pipe.unet.config.in_channels = 9
+        pipe.unet.config.sample_size = 64
+        pipe.vae_scale_factor = 8
+        loader = Mock()
+        loader.from_pretrained.return_value = pipe
+        modules = {
+            "torch": torch, "accelerate": Mock(), "peft": Mock(), "transformers": Mock(),
+            "PIL": SimpleNamespace(Image=Mock()),
+            "diffusers": SimpleNamespace(DiffusionPipeline=loader, StableDiffusionInpaintPipeline=Mock),
+        }
+        frame = np.full((112, 160, 3), 150, np.uint8)
+        boxes = adapter.region_boxes([[0.4, 0.2, 0.4, 0.2]], 160, 112, 64)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), \
+                patch.object(adapter.hinomo_device, "select_torch_device", return_value="cuda"):
+            model = Path(tmp)
+            (model / "model_index.json").write_text("{}")
+            request = dict(device="rocm", model_path=model, max_img_size=960, num_inference_steps=20)
+            inpaint = adapter.build_diffueraser_chunk_inpainter(request, Mock(), np, session)
+            for _ in range(2):
+                self.assertTrue(np.all(inpaint([frame], boxes, 64)[0] == 150))
+        self.assertEqual(pipe.call_count, 2)
+        self.assertEqual(torch.Generator.call_count, 2)
+        self.assertEqual(pipe.call_args.kwargs["num_inference_steps"], 20)
+        self.assertTrue(loader.from_pretrained.call_args.kwargs["use_safetensors"])
+        self.assertTrue(loader.from_pretrained.call_args.kwargs["local_files_only"])
+        self.assertFalse(loader.from_pretrained.call_args.kwargs["trust_remote_code"])
+        session.emit.assert_called_once()
+        self.assertEqual(session.emit.call_args.args, ("warning",))
+
+    def test_diffueraser_rejects_executable_models_without_importing_them(self):
+        adapter = self._diffueraser_adapter()
         with tempfile.TemporaryDirectory() as tmp:
             model = Path(tmp)
             (model / "model_index.json").write_text("{}")
@@ -306,14 +371,87 @@ class ProPainterAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(engine.EngineFailure, "HINOMO_PROPAINTERX_DIR"):
                 engine.prepare_model(session, dict(offline=True))
 
+    def test_managed_propainter_optimized_tensors(self):
+        import os
+        from types import SimpleNamespace
+
+        root = os.getenv("HINOMO_MANAGED_PROPAINTERX_DIR")
+        if not root or not os.getenv("HINOMO_DATA_DIR"):
+            self.skipTest("requires managed ProPainterX sources and local weights")
+        import torch
+        if not torch.version.hip or not torch.cuda.is_available():
+            self.skipTest("requires ROCm")
+        with patch.object(sys, "path", [root, *sys.path]), torch.inference_mode():
+            from model.modules.flow_comp_raft import RAFT_bi
+            from model.modules.sparse_transformer import SparseWindowAttention
+
+            torch.manual_seed(41)
+            path = Path(os.environ["HINOMO_DATA_DIR"]) / "models/watermark-propainterx/raft-things.pth"
+            raft = RAFT_bi(str(path), torch.device("cuda")).eval()
+            frames = torch.rand(1, 4, 3, 128, 160, device="cuda") * 2 - 1
+            expected = raft(frames, iters=20)
+            self.engine.optimize_raft(raft.fix_raft, torch)
+            for ref, actual in zip(expected, raft(frames, iters=20)):
+                self.assertTrue(torch.equal(ref, actual))
+
+            # Check both directions including the values inside the mask.
+            with patch.object(torch, "__version__", torch.__version__.partition("+")[0]):
+                from model.recurrent_flow_completion import RecurrentFlowCompleteNet
+            completion = RecurrentFlowCompleteNet(
+                str(path.with_name("recurrent_flow_completion.pth")), encoder_chunk_size=10
+            ).cuda().eval()
+            with torch.autocast("cuda", dtype=torch.float16):
+                flows = [torch.randn(1, 5, 2, 128, 160, device="cuda") for _ in range(2)]
+                masks = (torch.rand(1, 6, 1, 128, 160, device="cuda") > 0.6).float()
+                expected = completion.forward_bidirect_flow(flows, masks)[0]
+                self.engine.optimize_flow_completion(completion, torch)
+                actual = completion.forward_bidirect_flow(flows, masks)[0]
+                for ref, result in zip(expected, actual):
+                    self.assertTrue(torch.equal(ref, result))
+
+            attention = SparseWindowAttention(512, 4, (5, 9)).eval().cuda()
+            reference = attention.forward
+            block = SimpleNamespace(attention=attention)
+            model = SimpleNamespace(transformers=SimpleNamespace(transformer=[block]))
+            self.engine.optimize_attention(model, torch)
+            for half in (True, False):
+                with torch.autocast("cuda", enabled=half):
+                    for height, width in ((10, 18), (11, 19), (10, 18)):
+                        x = torch.randn(1, 5, height, width, 512, device="cuda")
+                        mask = torch.zeros(1, 3, height, width, 1, device="cuda")
+                        for rows in (0, 3, height):
+                            mask[:, :, :rows] = 1
+                            indices = torch.arange(1, 5, 2)
+                            ref = reference(x, mask, indices)
+                            actual = attention(x, mask, indices)
+                            self.assertTrue(torch.equal(ref, actual), (half, height, width, rows))
+
+    def test_propainter_constructors_reuse_only_matching_weights_and_settings(self):
+        from types import SimpleNamespace
+
+        constructors = [Mock(side_effect=lambda *args, **kwargs: object()) for _ in range(3)]
+        raft = SimpleNamespace(RAFT_bi=constructors[0])
+        flow = SimpleNamespace(RecurrentFlowCompleteNet=constructors[1])
+        paint = SimpleNamespace(InpaintGenerator=constructors[2])
+        modules = {"model": SimpleNamespace(recurrent_flow_completion=flow, propainter=paint),
+                   "model.modules": SimpleNamespace(flow_comp_raft=raft)}
+        with patch.dict(sys.modules, modules), patch("builtins.print"):
+            self.engine.reuse_models()
+            for factory in (raft.RAFT_bi, flow.RecurrentFlowCompleteNet, paint.InpaintGenerator):
+                self.assertIs(factory("w", option=1), factory("w", option=1))
+            for constructor in constructors:
+                constructor.assert_called_once_with("w", option=1)
+            self.assertIsNot(paint.InpaintGenerator("w", option=1), paint.InpaintGenerator("w", option=2))
+            self.assertIsNot(raft.RAFT_bi("w", option=1), raft.RAFT_bi("other", option=1))
+
     def test_cli_mask_and_compositing(self):
         import cv2
         engine, path = self.engine, self.path
 
-        def simulate(session, args, cwd, offline):
+        def simulate(args, *, cwd, **kwargs):
             self.assertEqual(args[args.index("--flow_model")+1], "raft")
             self.assertEqual({p.name for p in (cwd / "weights").iterdir()}, set(engine.WEIGHTS))
-            self.assertTrue(offline)
+            self.assertIn("--inference", args)
             self.assertIn("--no-fp16", args)
             self.assertEqual(args[args.index("--mask_dilation")+1], "0")
             masks = Path(args[args.index("-m")+1])
@@ -323,6 +461,10 @@ class ProPainterAdapterTests(unittest.TestCase):
                 mask = cv2.imread(str(png), 0)
                 self.assertEqual(np.count_nonzero(mask), 100)
                 self.assertTrue(cv2.imwrite(str(target / f"{i:04}.png"), np.full((*mask.shape, 3), 255, np.uint8)))
+            from contextlib import nullcontext
+            child = Mock(returncode=0)
+            child.poll.return_value = 0
+            return nullcontext(child)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -335,8 +477,8 @@ class ProPainterAdapterTests(unittest.TestCase):
                 mask = np.zeros((60, 80), np.uint8)
                 mask[10:20, col:col+10] = 255
                 batch.append((np.zeros((60, 80, 3), np.uint8), mask))
-            with patch.object(engine, "run_cli", simulate):
-                engine.inpaint(Mock(cancelled=threading.Event()), batch, params, (path, root), root)
+            with patch.object(engine.subprocess, "Popen", simulate), engine.InferenceWorker((path, root), root) as worker:
+                engine.inpaint(Mock(cancelled=threading.Event()), batch, params, worker, root, 0, 2)
             for frame, mask in batch:
                 np.testing.assert_array_equal(frame[:, :, 0], mask)
 

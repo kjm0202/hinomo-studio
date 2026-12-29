@@ -212,13 +212,31 @@ def validate_model_folder(model_dir):
 
     for path in (model_dir, *model_dir.parents):
         reject_link(path)
+    if not (model_dir / "model_index.json").is_file():
+        raise EngineFailure("MODEL_MISSING", "expected a Diffusers inpainting folder with model_index.json")
     for path in model_dir.rglob("*"):
         reject_link(path)
         if path.suffix.lower() in {".py", ".pyc", ".pyd", ".so", ".dll"}:
             raise EngineFailure("MODEL_MISSING", "expected a weights-only model directory")
 
 
-def build_diffueraser_chunk_inpainter(request, cv2, numpy):
+def pipeline_weight_options(model_dir):
+    # The SD 1.5 inpainting release supplies safetensors only as the fp16 variant.
+    unet = model_dir / "unet"
+    if ((unet / "diffusion_pytorch_model.fp16.safetensors").is_file()
+            and not (unet / "diffusion_pytorch_model.safetensors").is_file()):
+        return {"variant": "fp16"}
+    return {}
+
+
+def sd_inpaint_size(width, height, limit):
+    # Preserve the crop's aspect ratio. SD 1.5 otherwise stretches every crop
+    # to 512x512, including small, wide watermark regions.
+    ratio = min(2.0, limit / max(width, height))
+    return tuple(max(64, int(round(edge * ratio)) // 8 * 8) for edge in (width, height))
+
+
+def build_diffueraser_chunk_inpainter(request, cv2, numpy, session):
     try:
         import torch
     except ImportError as error:
@@ -242,7 +260,7 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
 
     try:
         from PIL import Image
-        from diffusers import DiffusionPipeline
+        from diffusers import DiffusionPipeline, StableDiffusionInpaintPipeline
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", f"diffusers pipeline unavailable: {error.name}") from error
 
@@ -250,8 +268,8 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
     try:
         validate_model_folder(model_dir)
         pipe = DiffusionPipeline.from_pretrained(
-            str(model_dir), torch_dtype=dtype, local_files_only=True, trust_remote_code=False,
-            use_safetensors=True,
+            str(model_dir), dtype=dtype, local_files_only=True, trust_remote_code=False,
+            use_safetensors=True, **pipeline_weight_options(model_dir),
         )
         pipe = pipe.to(device)
     except (EngineFailure, MemoryError, torch.cuda.OutOfMemoryError):
@@ -263,8 +281,11 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
 
     max_img_size = request["max_img_size"]
     num_steps = request["num_inference_steps"]
+    sd_inpaint = isinstance(pipe, StableDiffusionInpaintPipeline) and pipe.unet.config.in_channels == 9
+    warned = False
 
     def inpaint_chunk(frames, boxes, padding):
+        nonlocal warned
         output_frames = []
         with torch.inference_mode():
             for frame in frames:
@@ -275,7 +296,22 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
                     mask = numpy.zeros((ch, cw), numpy.uint8)
                     mask[top - o_top : bottom - o_top, left - o_left : right - o_left] = 255
                     long_side = max(ch, cw)
-                    if long_side > max_img_size:
+                    options = {}
+                    if sd_inpaint:
+                        limit = min(max_img_size, pipe.unet.config.sample_size * pipe.vae_scale_factor)
+                        sw, sh = sd_inpaint_size(cw, ch, limit)
+                        # Use the same initial noise for adjacent frames and
+                        # across chunk boundaries. Both text prompts are empty.
+                        options.update(
+                            width=sw, height=sh, guidance_scale=1.0,
+                            generator=torch.Generator(device="cpu").manual_seed(42),
+                        )
+                        # Do not interpolate the edge of the mark into the condition.
+                        radius = min(3, padding // 4)
+                        kernel = numpy.ones((2 * radius + 1,) * 2, numpy.uint8)
+                        in_img = Image.fromarray(crop)
+                        in_mask = Image.fromarray(cv2.dilate(mask, kernel))
+                    elif long_side > max_img_size:
                         ratio = max_img_size / float(long_side)
                         sw = max(8, (int(round(cw * ratio)) // 8) * 8)
                         sh = max(8, (int(round(ch * ratio)) // 8) * 8)
@@ -289,8 +325,18 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
                         image=in_img,
                         mask_image=in_mask,
                         num_inference_steps=num_steps,
-                    ).images[0]
-                    filled = numpy.asarray(result.resize((cw, ch)))
+                        **options,
+                    )
+                    if any(getattr(result, "nsfw_content_detected", None) or ()):
+                        if not warned:
+                            session.emit(
+                                "warning",
+                                message="The inpainting safety checker filtered a result. "
+                                "The engine retained the original pixels for filtered regions.",
+                            )
+                            warned = True
+                        continue
+                    filled = numpy.asarray(result.images[0].resize((cw, ch)))
                     alpha = feather_alpha(mask, padding, cv2, numpy)
                     blended = crop.astype(numpy.float32) * (1.0 - alpha) + filled.astype(numpy.float32) * alpha
                     work[o_top:o_bottom, o_left:o_right] = numpy.clip(blended + 0.5, 0, 255).astype(numpy.uint8)
@@ -419,7 +465,7 @@ def run(session, request):
             cv2, numpy, request["max_img_size"], request["num_inference_steps"]
         )
     else:
-        factory = lambda: build_diffueraser_chunk_inpainter(request, cv2, numpy)
+        factory = lambda: build_diffueraser_chunk_inpainter(request, cv2, numpy, session)
     finished = False
     try:
         finished = encode_frames(session, request, modules, factory)

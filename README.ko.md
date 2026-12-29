@@ -13,6 +13,7 @@
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
+  <img alt="AMD ROCm" src="https://img.shields.io/badge/GPU-AMD%20ROCm-b52126">
   <img alt="UI" src="https://img.shields.io/badge/UI-EN%20%7C%20KO%20%7C%20ZH-7654c4">
 </p>
 
@@ -42,7 +43,7 @@
 | 워터마크 제거 | 직접 마스크를 그리거나 ProPainterX의 자동 탐지 기능과 보호 영역을 활용할 수 있습니다. |
 | 업스케일링 | 엔진을 선택한 뒤 타일 크기나 배치 설정을 조절해 주세요. |
 | 자막 생성·번역 | 음성을 자막으로 변환하고 자막 트랙을 번역할 수 있습니다. 용어 사전도 적용할 수 있으며, 원격 번역에 실패한 구간은 설정해 둔 로컬 프로필로 다시 시도할 수 있습니다. |
-| 영상 처리 | 처리 단계의 순서와 구간을 정하고 1–5초 샘플을 비교해 보세요. 무손실 FFV1 체크포인트에서 작업을 재개할 수 있습니다. 영상은 NVENC로 인코딩하고 원본 오디오는 그대로 복사합니다. |
+| 영상 처리 | 처리 단계의 순서와 구간을 정하고 1–5초 샘플을 비교해 보세요. 무손실 FFV1 체크포인트에서 작업을 재개할 수 있습니다. 영상은 NVENC 또는 AMF로 인코딩하고 원본 오디오는 그대로 복사합니다. |
 | 엔진 설정 | 원클릭 설치 시 기본 경로를 추천합니다. 설치 위치를 바꾸거나 기존 폴더를 연결하고 업스트림 업데이트 알림을 확인할 수 있습니다. |
 | 프라이빗 모드 | 작업 이력에 원본 경로를 저장하지 않으며, 원격 번역은 작업마다 승인을 받습니다. 비정상 종료 후에도 유효한 세션을 익명으로 복구할 수 있습니다. |
 | 완료 후 전원 제어 | 대기열의 모든 작업이 끝나면 절전 모드로 전환하거나 시스템을 종료하도록 예약할 수 있습니다. 카운트다운은 기본 60초이며 그동안 예약을 취소할 수 있습니다. |
@@ -50,7 +51,9 @@
 
 ## 무설치 ZIP 실행
 
-Windows 11 x64, NVIDIA CUDA GPU와 드라이버, Microsoft Edge WebView2 Runtime을 준비해 주세요. 영상을 출력하려면 GPU와 FFmpeg 모두 NVENC를 지원해야 하며, 앱은 `nvidia-smi`로 GPU를 감지합니다. PATH에 `ffmpeg`와 `ffprobe`가 없어도 앱 실행 후 상단 안내 배너나 엔진 설정에서 **FFmpeg 자동 설치** 버튼으로 내려받아 체크섬을 검증한 뒤 바로 사용할 수 있습니다. 자동 설치 시 두 파일은 앱 데이터 폴더의 `<data_dir>/tools/ffmpeg/bin`에 저장됩니다. 수동으로 준비할 때는 `ffmpeg.exe`와 `ffprobe.exe`를 모두 해당 위치에 넣거나 두 파일이 있는 폴더를 `PATH`에 추가해 주세요.
+Windows 11 x64, Microsoft Edge WebView2 Runtime, NVIDIA CUDA 또는 AMD ROCm을 지원하는 GPU와 호환 그래픽 드라이버가 필요합니다. 영상을 출력하려면 GPU와 FFmpeg 모두 해당 인코더(NVIDIA NVENC 또는 AMD AMF)를 지원해야 합니다.
+
+PATH에 `ffmpeg`와 `ffprobe`가 없어도 앱 실행 후 상단 안내 배너나 엔진 설정에서 **FFmpeg 자동 설치** 버튼으로 내려받아 체크섬을 검증한 뒤 바로 사용할 수 있습니다. 자동 설치 시 두 파일은 앱 데이터 폴더의 `<data_dir>/tools/ffmpeg/bin`에 저장됩니다. 수동으로 준비할 때는 `ffmpeg.exe`와 `ffprobe.exe`를 모두 해당 위치에 넣거나 두 파일이 있는 폴더를 `PATH`에 추가해 주세요.
 
 **v1.2.3 이하에서 업그레이드하는 경우** 앱을 종료하고 처음 한 번은 v1.3.0을 수동으로 설치하세요. 새 폴더에 압축을 풀고 기존 데이터는 보존하세요. v1.3.0부터는 이후 서명된 버전을 업데이트 배너에서 설치할 수 있습니다.
 
@@ -94,7 +97,7 @@ flowchart LR
     end
     Gate -->|"IPC v1"| Engines["Isolated Python engine subprocesses"]
     Scheduler --> Media["Media pipeline"]
-    Media --> FFmpeg["FFprobe / FFmpeg / NVENC"]
+    Media --> FFmpeg["FFprobe / FFmpeg / NVENC / AMF"]
     Engines -->|"Progress and results"| Scheduler
     Scheduler -->|"Events"| Tauri
     Tauri --> UI
@@ -212,7 +215,7 @@ Hinomo Studio/
 | `apps/desktop/` | React·Astryx 화면, 번역, 환경설정과 프리셋 선택을 담당합니다. TypeScript 브리지가 명령을 보내고 이벤트를 구독합니다. |
 | `apps/desktop/src-tauri/` | Tauri 진입점과 비동기 명령을 제공합니다. AppRuntime이 경로를 결정하고 공유 상태를 초기화해 프론트엔드와 Rust 크레이트를 연결합니다. |
 | `crates/core/` | 작업, 시간 구간, 단계 순서, 하드웨어 등급, IPC 메시지와 번역 대체 규칙을 정의합니다. Tauri, DB, GPU 드라이버에 의존하지 않습니다. |
-| `crates/media/` | FFprobe 메타데이터, 프레임 시간, FFV1 중간 파일, NVENC 인코딩과 오디오 스트림 복사를 담당합니다. |
+| `crates/media/` | FFprobe 메타데이터, 프레임 시간, FFV1 중간 파일, NVENC·AMF 인코딩과 오디오 스트림 복사를 담당합니다. |
 | `crates/runtime/` | 대기열과 GPU 사용 제어, 자식 프로세스 감독, 격리 설치, SQLite 저장, 키링, 프라이빗 세션과 전원 제어를 담당합니다. |
 | `engines/` | 어댑터 11개에는 각각 entrypoint.py와 pyproject.toml이 있습니다. LaMa에는 uv.lock도 있습니다. 설치 프로그램은 엔진별로 독립된 환경을 만듭니다. |
 | `engines/sdk/` | Python 공용 메시지 처리, 워터마크 탐지, SeedVR2 실행기와 가중치 체크섬 목록을 제공합니다. |
@@ -243,12 +246,27 @@ Hinomo Studio/
 | 음성 인식 | Kotoba-Whisper (faster-whisper) | 4,096 | 어댑터 |
 | 음성 인식 | WhisperX | 6,144 | 어댑터 |
 
+### Windows에서 Radeon 감지와 VRAM 검사
+
+Radeon을 사용한다면 그래픽 드라이버를 먼저 설치하세요. 시스템에 ROCm SDK를 따로 설치할 필요는 없습니다. 앱의 엔진 설정에서 PyTorch 기반 엔진을 설치하면 해당 엔진의 `.venv`에 ROCm용 PyTorch와 필요한 라이브러리가 함께 설치됩니다. 처음 설치할 때는 인터넷 연결이 필요합니다.
+
+Hinomo는 `hipInfo`에서 외장 Radeon을 우선 선택합니다. 시스템에서 이 도구를 찾거나 실행할 수 없으면 Windows DXGI로 카드를 감지합니다. 모델명이 확인된 RX 6000·7000·9000 제품에는 해당 아키텍처의 ROCm 패키지를 설치하고, 아키텍처가 불확실하면 `device-all`을 사용합니다. Windows와 HIP의 GPU 번호는 다를 수 있어 설치된 엔진의 `hipInfo`로 실행 장치를 확인합니다. 이미 설정된 `HIP_VISIBLE_DEVICES`는 유지합니다.
+
+표의 최소 VRAM은 카드 용량 기준입니다. 외장 GPU의 Windows 메모리 사용량도 확인할 수 있으면 HIP와 Windows가 보고한 여유 공간 중 작은 값을 사용합니다. Radeon의 보고된 총량이 해당 정수 GiB 기준과 같거나 최대 256MiB 작으면, 실행 전 여유 공간 검사에서 시스템 예약분으로 최대 1/16(상한 1GiB)을 허용합니다. 예를 들어 16GiB급 Radeon에서 SeedVR2 7B는 15,360MiB 이상이 비어 있어야 합니다. 더 작은 용량 등급이나 별도로 요청한 더 높은 최소치에는 이 예외를 적용하지 않습니다. 해상도와 배치 크기에 따라 실행 중 메모리가 더 필요할 수 있습니다.
+
 ### 엔진별 추가 준비
 
+- **Kiyo V4·LTX v1.2** — 두 엔진 모두 [Radeon 최적화 버전 `ba1dfca`](https://github.com/kjm0202/kukkiri/commit/ba1dfca1bdecede0164137481d6ae911d6c5d633)을 사용합니다. 이전 버전이 설치돼 있으면 엔진 설정에서 각 엔진을 다시 설치하세요. gfx1030에서 LTX v1.2는 기본 설정으로 rocBLAS INT8을 검사한 뒤 `torchops`를 사용합니다. 지원 조건에 따라 직접 rocBLAS 또는 FP32로 전환하므로 환경변수를 따로 지정할 필요가 없습니다.
 - **SeedVR2 3B·7B** — 원클릭 설치 시 고정 커밋의 소스(Apache-2.0)를 `<data_dir>/sources/seedvr2/<commit>/`에 설치하고 SHA-256을 검증한 가중치를 `<data_dir>/models/upscale-seedvr2-3b/` 또는 `<data_dir>/models/upscale-seedvr2-7b/`에 저장합니다.
+- **SeedVR2 ROCm 자동 설정** — 첫 추론에서 별도 프로세스가 작은 합성 입력으로 3D 합성곱과 시간축을 채널로 묶은 2D 합성곱을 비교합니다. 결과가 유효한 방식 중 2D의 실행 시간 중앙값이 3D보다 10% 넘게 짧으면 2D를 선택합니다. Windows gfx1030에서는 GPU 시간 초과가 관찰된 MIOpen 후보를 미리 제외합니다. 다른 ROCm 기기에서는 3D 측정 실패 시 이 후보를 끄고 한 번 더 측정합니다. 실제 영상의 3D 추론 중 GPU 오류가 발생하거나 엔진이 비정상 종료하면 새 프로세스에서 해당 단계를 처음부터 2D로 한 번 재시도합니다. 성공하면 다음 작업에서도 같은 GPU·런타임·연산 정밀도에 2D를 사용합니다. 취소나 입력 오류는 전환 대상에서 제외합니다. 재측정하려면 작업 종료 후 `<data_dir>/state/seedvr2-conv-*.json`에서 해당 설정 파일을 삭제하세요. 프라이빗 모드에서는 새 측정 결과를 저장하지 않습니다.
 - **ProPainterX** — 비상업용 조건(S-Lab License 1.0)에 동의하면 고정 커밋의 소스를 `<data_dir>/sources/propainterx/<commit>/`에 설치하고 가중치 3종의 SHA-256을 검증해 `<data_dir>/models/watermark-propainterx/`에 저장합니다.
+  기본 설치에서는 영상 한 편을 처리하는 동안 RAFT, 흐름 보정, ProPainter 모델을 메모리에 유지합니다. 기본 80프레임 단위로 입력과 결과를 교체하고 작업이 끝나거나 취소되면 프로세스를 종료합니다. 직접 지정한 외부 소스는 호환성을 위해 구간마다 별도 실행합니다.
+  Windows ROCm의 gfx1030에서는 RAFT의 마지막 반복에서만 흐름을 원래 해상도로 확대하고, 어텐션은 각 영역에서 실제로 참조하는 이웃과 프레임만 모읍니다. 반복 횟수와 참조 범위는 그대로 유지합니다.
 - **설치 위치** — 두 엔진 모두 설치 창이나 엔진 설정에서 기본 추천 경로를 변경하거나 기존 폴더를 연결할 수 있습니다. 소스 경로는 각각 `HINOMO_SEEDVR2_DIR`과 `HINOMO_PROPAINTERX_DIR` 환경변수가 UI에 저장한 경로보다 우선합니다.
 - **DiffuEraser (실험적)** — 호환 Diffusers 모델을 직접 준비해 주세요. `model_index.json`과 safetensors 가중치를 포함한 폴더를 `<data_dir>/models/watermark-diffueraser/`에 두거나 GUI에서 모델 폴더를 선택합니다.
+  [SD 1.5 Inpainting](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-inpainting)으로 Transformers 5.27.1과 Diffusers 0.44.0에서 프레임별 복원을 확인했습니다. 모델 폴더 구조를 유지하고 JSON 설정, 토크나이저 파일, 안전성 검사기를 포함한 `*.fp16.safetensors` 파일 4개를 준비하세요. 기본 가중치가 없으면 어댑터가 FP16 파일을 자동 선택합니다.
+  기본 위치에 설치했다면 모델 경로를 비워 두세요. SD 1.5는 `Inference steps`를 20으로 설정해 짧은 구간부터 확인해 보세요. 프레임마다 같은 초기 노이즈를 사용해 깜빡임을 줄입니다. 안전성 검사기가 출력을 차단하면 해당 영역은 원본으로 유지하고 작업당 한 번 경고합니다.
+  [공식 DiffuEraser](https://github.com/lixiaowen-xw/DiffuEraser)의 `brushnet`과 `unet_main`만 있는 폴더에는 `model_index.json`이 없습니다. 이 가중치로 영상 전체를 복원하려면 공식 파이프라인과 추가 모델이 필요합니다.
 - **NVIDIA RTX Video SDK (BYOB, 고급 옵션)** — MPC-BE 등에서 실시간 업스케일링으로 재생할 때는 필요 없습니다. 파일을 재인코딩할 때만 선택적으로 등록해 주세요.
 - **Hinomo Studio 업데이트** — 엔진 설정에서 직접 새 버전을 확인하거나 자동 확인을 켜세요. 작업·미리보기·설치가 끝나고 전원 예약이 없을 때 **지금 업데이트**를 누르면 앱이 Ed25519 서명과 ZIP·개별 파일의 SHA-256을 검증합니다. 도우미가 관리 파일을 백업하고 교체한 뒤 새 앱의 정상 기동을 확인합니다. 기동에 실패하면 새 프로세스의 종료를 확인한 뒤 자동으로 이전 버전을 복원합니다. 프라이빗 모드에서는 자동 조회와 앱 내 교체를 차단하고 수동 조회 결과를 메모리에만 보관합니다. 검증에 실패한 버전은 설치하지 마세요.
 - **업스트림 업데이트 알림** — 엔진 설정에서 kukkiri, SeedVR2, ProPainterX, FlashVSR+의 새 커밋을 확인하고 변경 내역 링크를 열거나 현재 검증 버전을 유지할 수 있습니다. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회만 허용합니다.

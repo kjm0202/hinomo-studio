@@ -425,7 +425,7 @@ impl EngineInstaller {
             )?;
             view.check(spec)?;
             let _lock = self.lock_engine(id)?;
-            let directory = self.envs_root().join(id);
+            let directory = self.engine_dir(self.entry(id)?);
             self.verify_owned(&directory)?;
             let mut marker = self
                 .load_marker(&directory, id)

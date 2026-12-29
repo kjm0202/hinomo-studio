@@ -1425,6 +1425,7 @@ dependencies = [
  "toml 0.8.23",
  "url",
  "uuid",
+ "windows",
  "windows-sys 0.59.0",
  "zip",
 ]

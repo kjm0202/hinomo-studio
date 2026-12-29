@@ -23,7 +23,7 @@ no_deps_packages = [
     "torch-tensorrt==2.14.0+cu130",
     "dllist",
     "psutil",
-    "kukkiri @ https://github.com/treehog2/kukkiri/archive/8de1e03af4b005162c5c0f008a30e6b18962df8f.zip",
+    "kukkiri @ https://github.com/kjm0202/kukkiri/archive/ba1dfca1bdecede0164137481d6ae911d6c5d633.zip",
 ]
 
 [tool.uv]

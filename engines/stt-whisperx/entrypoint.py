@@ -274,6 +274,32 @@ def _progress_stream(session, phase, message):
         yield
 
 
+@contextmanager
+def _silero_import_compat(enabled):
+    # WhisperX imports pyannote 3 even with Silero VAD. Its annotations and
+    # default Audio instance reference APIs removed from ROCm torchaudio.
+    # Only cover import/model construction. Audio is decoded with PyAV.
+    if not enabled:
+        yield
+        return
+    from typing import Any
+    import torchaudio
+
+    added = []
+    try:
+        if not hasattr(torchaudio, "AudioMetaData"):
+            torchaudio.AudioMetaData = Any
+            added.append("AudioMetaData")
+        if not hasattr(torchaudio, "list_audio_backends"):
+            import soundfile  # noqa: F401
+            torchaudio.list_audio_backends = lambda: ["soundfile"]
+            added.append("list_audio_backends")
+        yield
+    finally:
+        for name in added:
+            delattr(torchaudio, name)
+
+
 def run_whisperx(session, request, av, numpy):
     try:
         import torch
@@ -300,7 +326,9 @@ def run_whisperx(session, request, av, numpy):
         raise EngineFailure("UNSUPPORTED", "speaker diarization requires an explicit Hugging Face token and is disabled by default")
 
     try:
-        with _progress_stream(session, 0, "loading whisperx model"):
+        with _progress_stream(session, 0, "loading whisperx model"), _silero_import_compat(
+            rocm_runtime and request["vad_method"] == "silero"
+        ):
             model = whisperx.load_model(
                 request["model_id"],
                 device=asr_device,

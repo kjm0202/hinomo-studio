@@ -13,6 +13,7 @@
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-16804b">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078d4">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-76b900">
+  <img alt="AMD ROCm" src="https://img.shields.io/badge/GPU-AMD%20ROCm-b52126">
   <img alt="UI" src="https://img.shields.io/badge/UI-EN%20%7C%20KO%20%7C%20ZH-7654c4">
 </p>
 
@@ -42,7 +43,7 @@ These screenshots show the actual frontend with simulated desktop responses. The
 | Watermark removal | Draw a mask or use ProPainterX detection and keep zones. |
 | Upscaling | Choose an engine and adjust tile size or batch settings. |
 | Subtitles and translation | Transcribe speech, translate subtitle tracks and apply a glossary. A configured local profile can retry failed remote chunks. |
-| Media pipeline | Reorder stages, select a clip and compare a 1–5 second sample. Resume from lossless FFV1 checkpoints and export with NVENC and original audio passthrough. |
+| Media pipeline | Reorder stages, select a clip and compare a 1–5 second sample. Resume from lossless FFV1 checkpoints and export with NVENC or AMF and original audio passthrough. |
 | Engine settings | One-click setup suggests default paths. Choose custom locations, link existing folders and check upstream update alerts. |
 | Private mode | Keep source paths out of persistent history, require per-job approval for remote translation and recover valid sessions anonymously after a crash. |
 | Power control | Optionally sleep or shut down after the queue finishes. The default 60-second countdown is cancellable. |
@@ -50,7 +51,9 @@ These screenshots show the actual frontend with simulated desktop responses. The
 
 ## Quick Start (Portable ZIP)
 
-Use Windows 11 x64 with an NVIDIA CUDA GPU and driver and Microsoft Edge WebView2 Runtime. Video export requires NVENC support in both the GPU and FFmpeg, and GPU detection uses `nvidia-smi`. If `ffmpeg` and `ffprobe` are not on PATH yet, click **Install FFmpeg** in the top banner or Engine Settings after launching the app to download and verify them automatically. Automatic installation saves both tools to `<data_dir>/tools/ffmpeg/bin` in the app data folder. For manual setup, put both `ffmpeg.exe` and `ffprobe.exe` there or add their folder to `PATH`.
+Use Windows 11 x64 with Microsoft Edge WebView2 Runtime, a GPU compatible with NVIDIA CUDA or AMD ROCm, and a compatible graphics driver. Video export requires both the GPU and FFmpeg to support the matching encoder (NVIDIA NVENC or AMD AMF).
+
+If `ffmpeg` and `ffprobe` are not on PATH yet, click **Install FFmpeg** in the top banner or Engine Settings after launching the app to download and verify them automatically. Automatic installation saves both tools to `<data_dir>/tools/ffmpeg/bin` in the app data folder. For manual setup, put both `ffmpeg.exe` and `ffprobe.exe` there or add their folder to `PATH`.
 
 **Upgrading from v1.2.3 or earlier?** Close Hinomo and install v1.3.0 manually once. Extract it into a new folder and keep your existing data. Starting with v1.3.0, the portable app can install later signed releases from the update banner.
 
@@ -94,7 +97,7 @@ flowchart LR
     end
     Gate -->|"IPC v1"| Engines["Isolated Python engine subprocesses"]
     Scheduler --> Media["Media pipeline"]
-    Media --> FFmpeg["FFprobe / FFmpeg / NVENC"]
+    Media --> FFmpeg["FFprobe / FFmpeg / NVENC / AMF"]
     Engines -->|"Progress and results"| Scheduler
     Scheduler -->|"Events"| Tauri
     Tauri --> UI
@@ -212,7 +215,7 @@ Hinomo Studio/
 | `apps/desktop/` | React and Astryx views, translations, preferences and preset selection. The TypeScript bridge sends commands and subscribes to events. |
 | `apps/desktop/src-tauri/` | Tauri entry point and asynchronous commands. AppRuntime resolves paths, initializes shared state and connects the frontend to the Rust crates. |
 | `crates/core/` | Pure rules for jobs, time ranges, stage order, hardware tiers, IPC messages and translation fallback. Independent of Tauri, databases and GPU drivers. |
-| `crates/media/` | FFprobe metadata, frame timing, FFV1 intermediates, NVENC encoding and audio stream copying. |
+| `crates/media/` | FFprobe metadata, frame timing, FFV1 intermediates, NVENC or AMF encoding and audio stream copying. |
 | `crates/runtime/` | Queues and GPU admission, subprocess supervision, isolated installs, SQLite persistence, keyring access, private sessions and power actions. |
 | `engines/` | Each of the 11 adapters has an entrypoint.py and a pyproject.toml. LaMa also ships uv.lock. The installer builds a separate environment per engine. |
 | `engines/sdk/` | Shared Python message handling, watermark detection, SeedVR2 execution and the weight checksum manifest. |
@@ -243,12 +246,27 @@ The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provid
 | Speech | Kotoba-Whisper (faster-whisper) | 4,096 | Adapter |
 | Speech | WhisperX | 6,144 | Adapter |
 
+### Radeon detection and VRAM checks on Windows
+
+Install a compatible AMD graphics driver first. A system-wide ROCm SDK is optional. When you install a PyTorch engine in Engine Settings, Hinomo installs ROCm PyTorch and the required libraries in that engine's `.venv`. Connect to the internet for the first installation.
+
+Hinomo prefers a discrete Radeon reported by `hipInfo`. When the system tool is missing or fails, it enumerates adapters with Windows DXGI. Recognized RX 6000, 7000 and 9000 models use architecture-specific ROCm packages. Unrecognized architectures use `device-all`. Windows and HIP can number GPUs differently, so the engine's own `hipInfo` can provide the launch index. An existing `HIP_VISIBLE_DEVICES` setting is preserved.
+
+The table lists nominal VRAM capacity. When Windows and HIP both report free memory for the same discrete GPU, Hinomo uses the lower value. When a Radeon reports a total at or up to 256 MiB below a matching whole-GiB minimum, the free-memory check allows up to 1/16 of that capacity for system reservations, capped at 1 GiB. For example, SeedVR2 7B needs at least 15,360 MiB free on a 16 GiB Radeon. Smaller capacity classes and explicitly higher memory requests receive no allowance. Actual memory use depends on resolution and batch size.
+
 ### Additional engine setup
 
+- **Kiyo V4 and LTX v1.2** — Both engines pin the [Radeon-optimized Kukkiri revision `ba1dfca`](https://github.com/kjm0202/kukkiri/commit/ba1dfca1bdecede0164137481d6ae911d6c5d633). If you have an older revision, reinstall each engine in Engine Settings. On gfx1030, LTX v1.2 checks rocBLAS INT8 before using `torchops` with the default settings. It can switch to direct rocBLAS or FP32 as needed. No environment override is required.
 - **SeedVR2 3B and 7B** — One-click setup installs the pinned source (Apache-2.0) under `<data_dir>/sources/seedvr2/<commit>/` and verifies the SHA-256 of the weights before saving them to `<data_dir>/models/upscale-seedvr2-3b/` or `<data_dir>/models/upscale-seedvr2-7b/`.
+- **SeedVR2 ROCm tuning** — On first inference a separate process compares native Conv3d with a mathematically equivalent Conv2d that folds time into channels. If both pass the synthetic check, Conv2d wins when its median latency is more than 10% lower. Windows gfx1030 skips the MIOpen candidate associated with GPU timeouts. Other ROCm devices retry once without that candidate if the 3D probe fails. If native inference hits a GPU error or the worker crashes during inference, a fresh worker retries the stage once in 2D from its original input. After a successful retry, subsequent jobs reuse 2D for the same GPU, runtime and compute dtype. Cancellation and input errors do not trigger this retry. To measure again, delete the relevant `<data_dir>/state/seedvr2-conv-*.json` file between jobs. Private mode does not save new results.
 - **ProPainterX** — After you accept the non-commercial terms (S-Lab License 1.0), setup installs the pinned source under `<data_dir>/sources/propainterx/<commit>/` and verifies the SHA-256 of each of the three weight files before saving them to `<data_dir>/models/watermark-propainterx/`.
+  With the managed installation, a single worker keeps RAFT, flow completion and ProPainter in memory for one video. It replaces inputs and outputs every 80 frames by default and exits on completion or cancellation. Custom source overrides keep a separate process per chunk for compatibility.
+  On Windows ROCm gfx1030 devices, RAFT upsamples flow only at the final iteration and attention gathers only the neighbors and frames each window uses. The iteration count and reference range stay unchanged.
 - **Installation paths** — For both engines, use the setup dialog or Engine Settings to change the suggested paths or link existing folders. The source overrides `HINOMO_SEEDVR2_DIR` and `HINOMO_PROPAINTERX_DIR` take precedence over saved UI paths.
 - **DiffuEraser (experimental)** — Supply a compatible Diffusers model folder with `model_index.json` and safetensors weights. Place it at `<data_dir>/models/watermark-diffueraser/` or select it in the GUI.
+  We verified per-frame inpainting with [SD 1.5 Inpainting](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-inpainting), Transformers 5.27.1 and Diffusers 0.44.0. Preserve the directory structure, JSON configs, tokenizer files and all four `*.fp16.safetensors` files including the safety checker. The adapter selects the FP16 variant when the default weights are absent.
+  Leave the model path empty for the default location. For SD 1.5, try 20 `Inference steps` on a short clip first. The adapter starts each frame with the same noise to reduce flicker. When the safety checker flags a result, it keeps the original pixels in the affected regions and warns once per job.
+  The [official DiffuEraser](https://github.com/lixiaowen-xw/DiffuEraser) checkpoint folder containing only `brushnet` and `unet_main` lacks `model_index.json`. Video inpainting with those weights requires the upstream pipeline and additional models.
 - **NVIDIA RTX Video SDK (BYOB, advanced option)** — Register your SDK only if you want to re-encode files with it. Real-time upscaling in players such as MPC-BE requires no SDK setup here.
 - **Hinomo Studio updates** — In Engine Settings, check for releases manually or enable automatic checks. When no jobs, previews, installs or power actions are active, select **Update now** to verify the Ed25519 signature and the SHA-256 hashes of the ZIP and its files. The helper backs up managed files, replaces them and checks that the new app starts. If startup fails, it rolls back after confirming the new process has exited. Private mode disables automatic checks and in-app replacement. Manual check results stay in memory. Do not install a release that fails verification.
 - **Upstream update alerts** — Engine Settings checks for new commits in kukkiri, SeedVR2, ProPainterX and FlashVSR+. Open the changelog link or keep the current verified version. Private mode blocks automatic checks and allows manual checks only.

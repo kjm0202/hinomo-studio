@@ -56,7 +56,17 @@ const matrix: Record<PresetGoal, EnginePreset>[] = [
   { fast: balanced, balanced: quality, max_quality: { ...maximum, upscale: "upscale-seedvr2-7b", blocks: 8 } },
 ];
 
-export function recommendPreset(resources: SystemResourcesInfo, goal: PresetGoal): Preset {
+// The default 2x SPAN model fits a 720p frame in one pass on a 16 GB Navi 21.
+// Keep the normal tile budget if other workloads are already using the card.
+export function gfx1030TspanTile(info: HardwareTierInfo | null) {
+  if (!info?.detected || info.total_vram_mb < 15360 || info.compute_backend !== "rocm" ||
+      info.gpu_arch?.split(":")[0] !== "gfx1030") {
+    return undefined;
+  }
+  return info.available_vram_mb >= 6144 ? 1280 : 512;
+}
+
+export function recommendPreset(resources: SystemResourcesInfo, goal: PresetGoal, gpu: HardwareTierInfo | null = null): Preset {
   const vram = resources.total_vram_mb;
   const ram = resources.total_ram_gb;
   const row =
@@ -69,5 +79,11 @@ export function recommendPreset(resources: SystemResourcesInfo, goal: PresetGoal
           : vram >= 20480 && ram >= 30 ? 4 : 3;
   const preset = resources.detected ? matrix[row][goal] : fallback[goal];
   const mosaicSensitivity = goal === "fast" ? "low" : goal === "balanced" ? "medium" : "high";
+  const tile = gfx1030TspanTile(gpu);
+  if (gpu?.compute_backend === "rocm" && tile && row >= 1 && resources.detected) {
+    const video = goal === "max_quality" ? quality : { ...fast, tile };
+    return { ...video, mosaic: preset.mosaic, mosaicSensitivity,
+      watermark: goal === "fast" ? "watermark-lama" : "watermark-propainterx" };
+  }
   return { ...preset, mosaicSensitivity };
 }

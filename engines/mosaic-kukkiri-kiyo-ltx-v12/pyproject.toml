@@ -36,7 +36,7 @@ no_deps_packages = [
     "cloudpickle",
     "ltx-core @ https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip#subdirectory=packages/ltx-core",
     "ltx-pipelines @ https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip#subdirectory=packages/ltx-pipelines",
-    "kukkiri @ https://github.com/treehog2/kukkiri/archive/8de1e03af4b005162c5c0f008a30e6b18962df8f.zip",
+    "kukkiri @ https://github.com/kjm0202/kukkiri/archive/ba1dfca1bdecede0164137481d6ae911d6c5d633.zip",
 ]
 
 [tool.uv]

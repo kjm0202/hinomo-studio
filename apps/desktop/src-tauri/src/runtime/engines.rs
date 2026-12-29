@@ -18,6 +18,7 @@ impl AppRuntime {
 
     pub fn list_engines(&self) -> Result<Vec<EngineCatalogItem>, String> {
         let mut items = Vec::with_capacity(self.catalog.entries().len());
+        let gpu = self.gpu_device_info();
         for entry in self.catalog.entries() {
             let status = self
                 .installer
@@ -58,6 +59,10 @@ impl AppRuntime {
                 byob: entry.byob,
                 resource_kind: entry.resource_kind,
                 min_vram_mb: entry.min_vram_mb,
+                preflight_vram_mb: hinomo_runtime::supervisor::catalog_vram_floor(
+                    entry.min_vram_mb,
+                    gpu.as_ref(),
+                ),
                 entrypoint: entry.entrypoint.clone(),
                 installable,
                 installed: status.installed,

@@ -294,6 +294,79 @@ async fn dry_run_inpaint_writes_ffv1_and_mp4_with_chunk_progress() {
 }
 
 #[tokio::test]
+#[ignore = "requires HINOMO_PYTHON with ROCm, local ProPainterX sources and weights"]
+async fn real_rocm_reuses_models_across_a_full_chunk_and_a_short_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let source = make_source(root.path(), 85);
+    let mut attempt = request(
+        root.path(),
+        &source,
+        "restored.mkv",
+        None,
+        json!({
+            "mask_regions": [[0.6, 0.7, 0.3, 0.2]],
+            "allow_download": false,
+            "mask_dilation": 0,
+            "subvideo_length": 80
+        }),
+    );
+    attempt
+        .command
+        .env
+        .insert("HINOMO_COMPUTE_BACKEND".into(), "rocm".into());
+    let report = supervisor()
+        .execute(attempt, CancellationToken::new())
+        .await
+        .unwrap();
+    let AttemptDisposition::Completed(artifact) = &report.disposition else {
+        panic!(
+            "{:?}\n{}",
+            report.disposition,
+            String::from_utf8_lossy(&report.stderr_tail)
+        );
+    };
+    let mut transformer = false;
+    let mut reused = false;
+    let mut complete = false;
+    let mut previous = 0;
+    for event in &report.events {
+        if let EventBody::Progress { report } = &event.body {
+            let message = report.message().unwrap_or_default();
+            println!("{} / {} {message}", report.completed(), report.total());
+            assert!(report.completed() >= previous);
+            previous = report.completed();
+            if (1..80).contains(&report.completed()) && message.contains("ROCm · transformer ") {
+                transformer = true;
+            }
+            if report.completed() == 80 && message.contains("ROCm · reusing models") {
+                reused = true;
+            }
+            if report.completed() == 85 && report.total().get() == 85 {
+                complete = true;
+            }
+        }
+    }
+    assert!(transformer && reused && complete);
+    let check = run_tool(&[
+        "verify",
+        source.to_str().unwrap(),
+        artifact.path().to_str().unwrap(),
+        "0.6",
+        "0.7",
+        "0.3",
+        "0.2",
+        "1",
+        "ffv1",
+        "85",
+    ]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[tokio::test]
 async fn dry_run_inpaint_honours_clip_range() {
     if !video_dependencies_available() {
         return;

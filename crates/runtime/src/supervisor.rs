@@ -28,6 +28,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[cfg(windows)]
+mod radeon_windows;
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RecoveryError {
     #[error("GPU memory query failed")]
@@ -53,6 +56,25 @@ pub struct GpuDeviceInfo {
     pub hip_device_index: Option<u32>,
     pub total_vram_mb: u64,
     pub available_vram_mb: u64,
+}
+
+/// A whole-GiB catalog minimum describes the card class. On Radeon the
+/// firmware and display can reserve part of that capacity even when idle.
+/// Keep the advertised minimum for larger GPUs and genuinely smaller cards.
+pub fn catalog_vram_floor(minimum_mb: u64, device: Option<&GpuDeviceInfo>) -> u64 {
+    let Some(gpu) = device else {
+        return minimum_mb;
+    };
+    if gpu.vendor == GpuVendor::Amd
+        && minimum_mb >= 4096
+        && minimum_mb.is_multiple_of(1024)
+        && (minimum_mb - 256..=minimum_mb).contains(&gpu.total_vram_mb)
+    {
+        // At most 1/16 of the nominal capacity, capped at 1 GiB.
+        minimum_mb - (minimum_mb / 16).min(1024)
+    } else {
+        minimum_mb
+    }
 }
 
 #[async_trait]
@@ -176,7 +198,28 @@ pub(crate) struct HipDevice {
     pub arch: Option<String>,
     pub is_integrated: bool,
     pub total_vram_mb: u64,
-    pub free_vram_mb: u64,
+    pub free_vram_mb: Option<u64>,
+}
+
+impl HipDevice {
+    fn available_mb(&self, native: Option<&GpuDeviceInfo>) -> u64 {
+        // A HIP process on Windows can see nearly all VRAM as free while
+        // another application holds it. Only combine comparable dGPU samples.
+        let windows_free = native
+            .filter(|card| {
+                !self.is_integrated
+                    && card.vendor == GpuVendor::Amd
+                    && card.name.eq_ignore_ascii_case(&self.name)
+                    && card.total_vram_mb.abs_diff(self.total_vram_mb) <= 256
+            })
+            .map(|card| card.available_vram_mb);
+        self.free_vram_mb
+            .into_iter()
+            .chain(windows_free)
+            .min()
+            .unwrap_or(self.total_vram_mb)
+            .min(self.total_vram_mb)
+    }
 }
 
 fn parse_mem_to_mb(value: &str) -> Option<u64> {
@@ -227,7 +270,7 @@ pub(crate) fn parse_hip_info_devices(text: &str) -> Vec<HipDevice> {
                     }
                     "memInfo.free" => {
                         if let Some(mb) = parse_mem_to_mb(val) {
-                            dev.free_vram_mb = mb;
+                            dev.free_vram_mb = Some(mb);
                         }
                     }
                     _ => {}
@@ -246,7 +289,7 @@ pub(crate) fn parse_hip_info_devices(text: &str) -> Vec<HipDevice> {
                     arch: None,
                     is_integrated: false,
                     total_vram_mb: 0,
-                    free_vram_mb: 0,
+                    free_vram_mb: None,
                 });
             }
         }
@@ -285,7 +328,7 @@ pub fn discover_hip_info() -> Option<PathBuf> {
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             candidates.push(
                 PathBuf::from(profile)
-                    .join(".rocm-nightly")
+                    .join(".rocm-stable")
                     .join("Scripts")
                     .join(exe_name),
             );
@@ -333,11 +376,13 @@ impl RocmGpuMonitor {
 
     async fn query_hip_device(&self) -> Option<HipDevice> {
         let exe = self.hip_info.as_deref()?;
-        let output = crate::background_command(exe)
-            .kill_on_drop(true)
-            .output()
-            .await
-            .ok()?;
+        let output = time::timeout(
+            Duration::from_secs(5),
+            crate::background_command(exe).kill_on_drop(true).output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
         if !output.status.success() {
             return None;
         }
@@ -365,12 +410,17 @@ impl RocmGpuMonitor {
     }
 
     pub async fn probe_device_info(&self) -> Option<GpuDeviceInfo> {
-        if let Some(dev) = self.query_hip_device().await {
-            let available = if dev.free_vram_mb > 0 {
-                dev.free_vram_mb
-            } else {
-                dev.total_vram_mb
-            };
+        #[cfg(windows)]
+        let (hip, native) = tokio::join!(self.query_hip_device(), async {
+            tokio::task::spawn_blocking(radeon_windows::probe)
+                .await
+                .ok()
+                .flatten()
+        });
+        #[cfg(not(windows))]
+        let (hip, native) = (self.query_hip_device().await, None);
+        if let Some(dev) = hip {
+            let available_vram_mb = dev.available_mb(native.as_ref());
             return Some(GpuDeviceInfo {
                 vendor: GpuVendor::Amd,
                 name: if dev.name.is_empty() {
@@ -381,8 +431,11 @@ impl RocmGpuMonitor {
                 arch: dev.arch,
                 hip_device_index: Some(dev.index),
                 total_vram_mb: dev.total_vram_mb,
-                available_vram_mb: available,
+                available_vram_mb,
             });
+        }
+        if native.is_some() {
+            return native;
         }
         let (total, free) = self.query_amd_smi_vram().await?;
         Some(GpuDeviceInfo {
@@ -517,13 +570,40 @@ pub async fn wait_for_vram(
     limit: Duration,
     interval: Duration,
 ) -> Result<u64, RecoveryError> {
+    wait_for_memory(monitor, required_mb, false, limit, interval)
+        .await
+        .map(|(free, _)| free)
+}
+
+async fn wait_for_memory(
+    monitor: &dyn GpuMonitor,
+    required_mb: u64,
+    catalog_minimum: bool,
+    limit: Duration,
+    interval: Duration,
+) -> Result<(u64, Option<u32>), RecoveryError> {
     let deadline = Instant::now() + limit;
     loop {
-        let available = time::timeout_at(deadline, monitor.available_vram_mb())
+        let sample = async {
+            // Both figures must describe the same adapter at the same instant.
+            if let Some(gpu) = monitor.device_info().await {
+                let floor = if catalog_minimum {
+                    catalog_vram_floor(required_mb, Some(&gpu))
+                } else {
+                    required_mb
+                };
+                return Ok((gpu.available_vram_mb, floor, gpu.hip_device_index));
+            }
+            monitor
+                .available_vram_mb()
+                .await
+                .map(|mb| (mb, required_mb, None))
+        };
+        let (available, floor, hip_index) = time::timeout_at(deadline, sample)
             .await
             .map_err(|_| RecoveryError::Timeout)??;
-        if available >= required_mb {
-            return Ok(available);
+        if available >= floor {
+            return Ok((available, hip_index));
         }
         if Instant::now() >= deadline {
             return Err(RecoveryError::Timeout);
@@ -749,6 +829,50 @@ impl Supervisor {
 
     pub async fn execute_with_events(
         &self,
+        request: AttemptRequest,
+        cancel: CancellationToken,
+        observer: Option<broadcast::Sender<IpcEvent>>,
+    ) -> Result<AttemptReport, SupervisorError> {
+        if !matches!(
+            request.spec.engine_id.as_str(),
+            "upscale-seedvr2-3b" | "upscale-seedvr2-7b"
+        ) {
+            return self.execute_once(request, cancel, observer).await;
+        }
+        let first = self
+            .execute_once(request.clone(), cancel.clone(), observer.clone())
+            .await?;
+        // A failed HIP context cannot safely be reused. The marker is armed
+        // only during native ROCm inference, including an abrupt worker exit.
+        let dir = request.work_root.join(&first.attempt_id);
+        let marker = dir.join(".seedvr2-native-active");
+        if cancel.is_cancelled()
+            || !matches!(
+                first.disposition,
+                AttemptDisposition::Failed {
+                    code: EngineErrorCode::EngineCrash | EngineErrorCode::Oom,
+                    ..
+                }
+            )
+            || !marker.is_file()
+            || dir.canonicalize()? != request.work_root.canonicalize()?.join(&first.attempt_id)
+        {
+            return Ok(first);
+        }
+        let mut retry = request;
+        retry
+            .command
+            .env
+            .insert("HINOMO_SEEDVR2_RETRY_2D".into(), "1".into());
+        // execute_once has joined the old process tree. Use a new attempt
+        // directory and the original stage input, never the partial video.
+        let _ = std::fs::remove_file(marker);
+        let _ = std::fs::remove_file(dir.join(&retry.spec.output_path));
+        self.execute_once(retry, cancel, observer).await
+    }
+
+    async fn execute_once(
+        &self,
         mut request: AttemptRequest,
         cancel: CancellationToken,
         observer: Option<broadcast::Sender<IpcEvent>>,
@@ -767,16 +891,42 @@ impl Supervisor {
         {
             return Err(SupervisorError::InvalidRequest);
         }
-        request.required_vram_mb = EngineCatalog::builtin()
-            .and_then(|catalog| {
-                catalog.gpu_requirement(&request.spec.engine_id, None, request.required_vram_mb)
-            })
+        let catalog = EngineCatalog::builtin().map_err(|_| SupervisorError::InvalidRequest)?;
+        let engine_id = &request.spec.engine_id;
+        request.required_vram_mb = catalog
+            .gpu_requirement(engine_id, None, request.required_vram_mb)
             .map_err(|_| SupervisorError::InvalidRequest)?;
+        // Custom engines and requests exceeding a catalog minimum stay strict.
+        let catalog_minimum = catalog
+            .get(engine_id)
+            .is_some_and(|entry| entry.min_vram_mb == request.required_vram_mb);
         let attempt_id = Uuid::new_v4().to_string();
-        let available_before_mb = tokio::select! {
-            result = self.check_available(request.required_vram_mb) => result?,
+        // DXGI ordinals and HIP ordinals can differ on iGPU + dGPU systems.
+        // If the OS probe lacked a HIP ordinal, use the installed wheel's
+        // helper to check and launch on the very same adapter.
+        #[cfg(windows)]
+        let bundled = crate::installer::engine_hip_info(&request.command)
+            .map(|exe| RocmGpuMonitor::new(Some(exe)));
+        #[cfg(not(windows))]
+        let bundled: Option<RocmGpuMonitor> = None;
+        let monitor: &dyn GpuMonitor = match &bundled {
+            Some(probe) => probe,
+            None => self.monitor.as_ref(),
+        };
+        let (available, hip_index) = tokio::select! {
+            result = wait_for_memory(
+                monitor, request.required_vram_mb, catalog_minimum,
+                self.config.recovery_timeout, self.config.recovery_interval,
+            ) => result?,
             _ = cancel.cancelled() => return Ok(cancelled_before_spawn(attempt_id)),
         };
+        if let (Some(_), Some(index)) = (bundled, hip_index) {
+            request
+                .command
+                .env
+                .insert("HIP_VISIBLE_DEVICES".into(), index.to_string().into());
+        }
+        let available_before_mb = Some(available);
         if cancel.is_cancelled() {
             return Ok(cancelled_before_spawn(attempt_id));
         }
@@ -1535,6 +1685,73 @@ impl Drop for ProcessTree {
 mod tests {
     use super::*;
 
+    fn radeon(total: u64, available: u64) -> GpuDeviceInfo {
+        GpuDeviceInfo {
+            vendor: GpuVendor::Amd,
+            name: "Radeon".into(),
+            arch: Some("gfx1201".into()),
+            hip_device_index: Some(1),
+            total_vram_mb: total,
+            available_vram_mb: available,
+        }
+    }
+
+    #[test]
+    fn catalog_margin_only_applies_to_matching_radeon_capacity() {
+        for (nominal, total, floor) in [
+            (4096, 4076, 3840),
+            (8192, 8172, 7680),
+            (12288, 12268, 11520),
+            (16384, 16364, 15360),
+            (16384, 16384, 15360),
+            (16384, 12288, 16384),
+            (16384, 15360, 16384),
+            (16384, 24576, 16384),
+            (7680, 7680, 7680),
+            (6000, 5990, 6000),
+        ] {
+            assert_eq!(catalog_vram_floor(nominal, Some(&radeon(total, 0))), floor);
+        }
+        assert_eq!(catalog_vram_floor(16384, None), 16384);
+        for vendor in [GpuVendor::Nvidia, GpuVendor::Unknown] {
+            let gpu = GpuDeviceInfo {
+                vendor,
+                ..radeon(16364, 16230)
+            };
+            assert_eq!(catalog_vram_floor(16384, Some(&gpu)), 16384);
+        }
+    }
+
+    #[tokio::test]
+    async fn radeon_catalog_preflight_checks_free_memory_and_preserves_strict_requests() {
+        struct Card(GpuDeviceInfo);
+        #[async_trait]
+        impl GpuMonitor for Card {
+            async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+                Ok(self.0.available_vram_mb)
+            }
+            async fn device_info(&self) -> Option<GpuDeviceInfo> {
+                Some(self.0.clone())
+            }
+        }
+        let short = Duration::from_millis(8);
+        let interval = Duration::from_millis(1);
+        for free in [16230, 15360, 15359, 0] {
+            let gpu = Card(radeon(16364, free));
+            let result = wait_for_memory(&gpu, 16384, true, short, interval).await;
+            if free >= 15360 {
+                assert_eq!(result, Ok((free, Some(1))));
+            } else {
+                assert_eq!(result, Err(RecoveryError::Timeout));
+            }
+        }
+        let gpu = Card(radeon(16364, 16230));
+        assert_eq!(
+            wait_for_vram(&gpu, 16384, short, interval).await,
+            Err(RecoveryError::Timeout)
+        );
+    }
+
     const SAMPLE_HIP_INFO: &str = r#"
 --------------------------------------------------------------------------------
 device#                           0
@@ -1563,7 +1780,7 @@ memInfo.free:                     15.85 GB (99%)
         assert!(!devices[1].is_integrated);
         assert_eq!(devices[1].arch.as_deref(), Some("gfx1030"));
         assert_eq!(devices[1].total_vram_mb, 16364);
-        assert_eq!(devices[1].free_vram_mb, 16230);
+        assert_eq!(devices[1].free_vram_mb, Some(16230));
 
         let preferred = select_preferred_hip_device(&devices).unwrap();
         assert_eq!(preferred.index, 1);
@@ -1584,7 +1801,24 @@ memInfo.free:                     6144 MB
         let preferred = select_preferred_hip_device(&devices).unwrap();
         assert_eq!(preferred.index, 0);
         assert_eq!(preferred.total_vram_mb, 8192);
-        assert_eq!(preferred.free_vram_mb, 6144);
+        assert_eq!(preferred.free_vram_mb, Some(6144));
+    }
+
+    #[test]
+    fn memory_samples_match_the_hip_card_and_preserve_zero_free() {
+        let mut hip = parse_hip_info_devices(SAMPLE_HIP_INFO).pop().unwrap();
+        let mut native = radeon(16337, 5100);
+        assert_eq!(hip.available_mb(Some(&native)), 16230);
+        native.name.clone_from(&hip.name);
+        assert_eq!(hip.available_mb(Some(&native)), 5100);
+        native.total_vram_mb = 8192;
+        assert_eq!(hip.available_mb(Some(&native)), 16230);
+        native.total_vram_mb = 16337;
+        hip.free_vram_mb = None;
+        assert_eq!(hip.available_mb(Some(&native)), 5100);
+        hip.free_vram_mb = Some(0);
+        assert_eq!(hip.available_mb(Some(&native)), 0);
+        assert_eq!(hip.available_mb(None), 0);
     }
 
     #[test]

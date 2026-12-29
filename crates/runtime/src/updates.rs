@@ -18,10 +18,10 @@ struct Repo {
 }
 const REPOS: &[Repo] = &[
     Repo {
-        name: "treehog2/kukkiri",
+        name: "kjm0202/kukkiri",
         ids: &["mosaic-kukkiri-kiyo-v4", "mosaic-kukkiri-kiyo-ltx-v12"],
-        branch: "main",
-        rev: "8de1e03af4b005162c5c0f008a30e6b18962df8f",
+        branch: "exp/gfx1030-rocblas-torchops",
+        rev: "ba1dfca1bdecede0164137481d6ae911d6c5d633",
     },
     Repo {
         name: "numz/ComfyUI-SeedVR2_VideoUpscaler",

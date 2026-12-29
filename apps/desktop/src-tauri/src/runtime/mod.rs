@@ -313,7 +313,13 @@ impl AppRuntime {
             ),
         ]);
         if matches!(self.compute_backend, ComputeBackend::Rocm { .. })
-            && env::var_os("HIP_VISIBLE_DEVICES").is_none()
+            && [
+                "HIP_VISIBLE_DEVICES",
+                "ROCR_VISIBLE_DEVICES",
+                "CUDA_VISIBLE_DEVICES",
+            ]
+            .iter()
+            .all(|key| env::var_os(key).is_none())
         {
             if let Some(index) = self
                 .cached_gpu_info

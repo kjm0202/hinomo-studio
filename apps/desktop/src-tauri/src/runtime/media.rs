@@ -17,7 +17,7 @@ use hinomo_runtime::pipeline::{
     WATERMARK_PROPAINTERX_ENGINE_ID,
 };
 use hinomo_runtime::supervisor::detect_hardware_tier as runtime_detect_hardware_tier;
-use hinomo_runtime::supervisor::GpuVendor;
+use hinomo_runtime::supervisor::{DetectedHardwareTier, GpuVendor};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -96,7 +96,15 @@ impl AppRuntime {
         let gpu_name = info.as_ref().map(|d| d.name.clone());
         let gpu_arch = info.as_ref().and_then(|d| d.arch.clone());
         let compute_backend = self.compute_backend.label().to_owned();
-        match runtime_detect_hardware_tier(self.gpu_monitor.as_ref()).await {
+        let detection = match info {
+            Some(gpu) => Ok(DetectedHardwareTier {
+                tier: HardwareTier::from_vram_mb(gpu.total_vram_mb),
+                total_vram_mb: gpu.total_vram_mb,
+                available_vram_mb: gpu.available_vram_mb,
+            }),
+            None => runtime_detect_hardware_tier(self.gpu_monitor.as_ref()).await,
+        };
+        match detection {
             Ok(detected) => HardwareTierResponse {
                 detected: true,
                 tier: detected.tier,

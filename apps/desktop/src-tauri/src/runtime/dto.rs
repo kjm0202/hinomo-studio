@@ -46,6 +46,7 @@ pub struct EngineCatalogItem {
     pub byob: bool,
     pub resource_kind: ResourceKind,
     pub min_vram_mb: u64,
+    pub preflight_vram_mb: u64,
     pub entrypoint: Option<String>,
     pub installable: bool,
     pub installed: bool,

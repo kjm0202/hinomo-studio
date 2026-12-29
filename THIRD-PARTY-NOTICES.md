@@ -60,8 +60,8 @@ Hinomo Studio provides its own execution adapters for 11 of the 13 catalog entri
 |---|---|
 | LaMa | [LaMa](https://github.com/advimman/lama) and `simple-lama-inpainting` 0.1.0. The catalog lists Apache-2.0. |
 | ProPainterX | Pinned source or local checkout of [Zarxrax/ProPainterX](https://github.com/Zarxrax/ProPainterX). S-Lab License 1.0. Use requires explicit agreement to the non-commercial use restriction. |
-| DiffuEraser | Apache-2.0. The adapter uses `diffusers` 0.29.2 to load the model from the directory specified by the user. |
-| kukkiri kiyo-v4 | [treehog2/kukkiri](https://github.com/treehog2/kukkiri). GPL-3.0-only AND Apache-2.0. |
+| DiffuEraser | The adapter uses `diffusers` 0.44.0 (Apache-2.0) and Transformers 5. [SD 1.5 Inpainting](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-inpainting) is an optional, separately downloaded model under its own license. |
+| kukkiri kiyo-v4 | [kjm0202/kukkiri](https://github.com/kjm0202/kukkiri/tree/ba1dfca1bdecede0164137481d6ae911d6c5d633), a fork of [treehog2/kukkiri](https://github.com/treehog2/kukkiri). GPL-3.0-only AND Apache-2.0. |
 | kukkiri kiyo-ltx-v1.2 | kukkiri and [LTX-2](https://github.com/Lightricks/LTX-2). GPL-3.0-only AND Apache-2.0. The LTX-2.x Community License applies to the weights. |
 | lada BasicVSR++ | AGPL-3.0. This planned entry has no execution adapter. |
 | TSPAN | [spandrel](https://github.com/chaiNNer-org/spandrel) uses MIT. The default 2× and 4× weights are listed under Apache-2.0. |

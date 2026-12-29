@@ -220,6 +220,7 @@ export interface EngineCatalogItem {
   byob: boolean;
   resource_kind: ResourceKind;
   min_vram_mb: number;
+  preflight_vram_mb?: number;
   entrypoint: string | null;
   installable: boolean;
   installed: boolean;

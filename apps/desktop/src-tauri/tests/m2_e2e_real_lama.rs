@@ -463,7 +463,7 @@ assert roi_after_mean < 210.0 and roi_diff > 40.0, f"watermark not removed: afte
 }
 
 #[tokio::test]
-#[ignore = "real AMD RX GPU + ROCm nightly + AMD VCE E2E test"]
+#[ignore = "real AMD RX GPU + ROCm + AMD VCE E2E test"]
 async fn m2_wave3_real_lama_rocm_vertical_e2e() {
     use hinomo_runtime::installer::ComputeBackend;
     use hinomo_runtime::supervisor::{GpuMonitor, GpuVendor, RocmGpuMonitor};
@@ -511,7 +511,7 @@ async fn m2_wave3_real_lama_rocm_vertical_e2e() {
         "expected AMD VCE (AMF) encoder backend"
     );
 
-    // Step 1: Real EngineInstaller::install via GithubUvProvider (ROCm nightly wheels)
+    // Step 1: Real EngineInstaller::install via GithubUvProvider (ROCm wheels)
     let install_start = Instant::now();
     let install_status = runtime
         .install_engine("watermark-lama".into(), true, |progress| {

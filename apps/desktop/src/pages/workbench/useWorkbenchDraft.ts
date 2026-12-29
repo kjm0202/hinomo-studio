@@ -1,6 +1,6 @@
 import { useTranslation } from "../../lib/language";
 import { clampTimecode, clipTime, parseTimecode, formatTimecode } from "../../lib/timecode";
-import { painterPreset, recommendPreset, type PresetGoal } from "../../lib/hardwarePresets";
+import { gfx1030TspanTile, painterPreset, recommendPreset, type PresetGoal } from "../../lib/hardwarePresets";
 import { readPreferences, outputDirectoryBinding, updatePreferences, saveMaskPreset, deleteMaskPreset } from "../../lib/preferences";
 import { approvedFor, httpsOrigin, type RemoteApproval } from "../../lib/remoteApproval";
 import { detectionDefaults, detectionInput } from "../../lib/watermarkDetection";
@@ -372,7 +372,7 @@ export function useWorkbenchDraft({
           setTspanScale(tspanPreset.scale);
         }
         if (typeof tspanPreset.tile_size === "number") {
-          setTspanTileSize(tspanPreset.tile_size);
+          setTspanTileSize(gfx1030TspanTile(info) ?? tspanPreset.tile_size);
         }
         if (typeof tspanPreset.tile_overlap === "number") {
           setTspanTileOverlap(tspanPreset.tile_overlap);
@@ -717,14 +717,14 @@ export function useWorkbenchDraft({
     setActivePresetGoal(goal);
     const preset = recommendPreset(resources ?? {
       detected: false, tier: "below8_gb", total_vram_mb: 0, available_vram_mb: 0, total_ram_gb: 0,
-    }, goal);
+    }, goal, hardwareTierInfo);
     setPainterEdits(null);
     setPainterCrop(null);
     setWatermarkEngineId(preset.watermark);
     setUpscaleEngineId(preset.upscale);
     setTspanTileSize(preset.tile);
-    setSeedEncodeTile(preset.tile);
-    setSeedDecodeTile(preset.tile);
+    setSeedEncodeTile(Math.min(512, preset.tile));
+    setSeedDecodeTile(Math.min(512, preset.tile));
     setSeedBatchSize(preset.batch);
     setSeedBlocksToSwap(preset.blocks);
     setTspanScale(2);
@@ -875,7 +875,8 @@ export function useWorkbenchDraft({
   };
 
   const lowVram = resources?.detected && activeStageOrder.some(stage => {
-    const minimum = enginesById.get(selectedEngineIdForStage(stage))?.min_vram_mb ?? 0;
+    const engine = enginesById.get(selectedEngineIdForStage(stage));
+    const minimum = engine?.preflight_vram_mb ?? engine?.min_vram_mb ?? 0;
     return minimum > resources.available_vram_mb;
   });
 
