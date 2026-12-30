@@ -202,6 +202,10 @@ class WatermarkTests(unittest.TestCase):
 class ProPainterAdapterTests(unittest.TestCase):
     def setUp(self):
         import hashlib
+        if sys.platform == "darwin":
+            # Model fixtures must not pass through the system /var symlink.
+            root = str(Path(tempfile.gettempdir()).resolve())
+            self.enterContext(patch.object(tempfile, "tempdir", root))
         path = Path(__file__).resolve().parents[1] / "watermark-propainterx" / "entrypoint.py"
         spec = importlib.util.spec_from_file_location("propainterx", path)
         engine = importlib.util.module_from_spec(spec)
@@ -306,15 +310,39 @@ class ProPainterAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(engine.EngineFailure, "HINOMO_PROPAINTERX_DIR"):
                 engine.prepare_model(session, dict(offline=True))
 
+    def test_apple_rejects_invalid_pixels_before_png_encoding(self):
+        import runpy
+        import warnings
+
+        # The upstream CLI suppresses warnings and casts predictions to uint8.
+        # A real black prediction must remain valid, unlike a non-finite value.
+        wrapper = runpy.run_path(str(self.path.parent / "macos-arm64" / "frames.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "inference.py"
+            for value in ("-1.0", "np.nan", "np.inf", "-np.inf"):
+                script.write_text(
+                    "import numpy as np, warnings\n"
+                    "warnings.filterwarnings('ignore')\n"
+                    f"pixel = (np.array([{value}]) + 1) * 127.5\n"
+                    "assert pixel.astype(np.uint8)[0] == 0\n"
+                )
+                with self.subTest(value=value), warnings.catch_warnings():
+                    if value == "-1.0":
+                        wrapper["run_inference"](script)
+                    else:
+                        with self.assertRaises(FloatingPointError):
+                            wrapper["run_inference"](script)
+
     def test_cli_mask_and_compositing(self):
         import cv2
+        import os
         engine, path = self.engine, self.path
 
         def simulate(session, args, cwd, offline):
             self.assertEqual(args[args.index("--flow_model")+1], "raft")
             self.assertEqual({p.name for p in (cwd / "weights").iterdir()}, set(engine.WEIGHTS))
             self.assertTrue(offline)
-            self.assertIn("--no-fp16", args)
+            self.assertEqual(args.count("--no-fp16"), int(backend == "apple_mps" or not fp16))
             self.assertEqual(args[args.index("--mask_dilation")+1], "0")
             masks = Path(args[args.index("-m")+1])
             target = Path(args[args.index("-o")+1]) / "input" / "frames"
@@ -335,10 +363,16 @@ class ProPainterAdapterTests(unittest.TestCase):
                 mask = np.zeros((60, 80), np.uint8)
                 mask[10:20, col:col+10] = 255
                 batch.append((np.zeros((60, 80, 3), np.uint8), mask))
-            with patch.object(engine, "run_cli", simulate):
-                engine.inpaint(Mock(cancelled=threading.Event()), batch, params, (path, root), root)
-            for frame, mask in batch:
-                np.testing.assert_array_equal(frame[:, :, 0], mask)
+            for backend in ("apple_mps", "cuda"):
+                for fp16 in (True, False):
+                    with self.subTest(backend=backend, fp16=fp16), \
+                            patch.dict(os.environ, {"HINOMO_COMPUTE_BACKEND": backend}), \
+                            patch.object(engine, "run_cli", simulate):
+                        params["fp16"] = fp16
+                        images = [(frame.copy(), mask) for frame, mask in batch]
+                        engine.inpaint(Mock(cancelled=threading.Event()), images, params, (path, root), root)
+                        for frame, mask in images:
+                            np.testing.assert_array_equal(frame[:, :, 0], mask)
 
 
 if __name__ == "__main__":

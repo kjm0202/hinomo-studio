@@ -18,18 +18,16 @@ pub use dto::{
     TranslationProfileView, VideoStageInput,
 };
 use hinomo_media::MediaTools;
-use hinomo_runtime::catalog::EngineCatalog;
+use hinomo_runtime::catalog::{ComputeBackend, EngineCatalog};
 use hinomo_runtime::ffmpeg::{
-    detect_ffmpeg_status, install_managed_ffmpeg, FfmpegInstallProgress, FfmpegStatus,
+    detect_with_tools, install_managed_ffmpeg, FfmpegInstallProgress, FfmpegStatus,
 };
 use hinomo_runtime::installer::{EngineInstaller, GithubUvProvider, UvProvider};
 use hinomo_runtime::keyring::{MemorySecretStore, SecretStore};
 use hinomo_runtime::persistence::SqliteStore;
 use hinomo_runtime::pipeline::WATERMARK_LAMA_ENGINE_ID;
 use hinomo_runtime::scheduler::{NoCompletionHook, Scheduler};
-use hinomo_runtime::supervisor::{
-    EngineCommand, GpuMonitor, NvidiaSmi, Supervisor, SupervisorConfig,
-};
+use hinomo_runtime::supervisor::{EngineCommand, GpuMonitor, Supervisor, SupervisorConfig};
 use hinomo_runtime::translate::{
     OpenAiTransport, TranslateError, TranslationRequest, TranslationResponse, TranslationService,
     TranslationTransport,
@@ -65,7 +63,6 @@ impl TranslationTransport for DisabledTranslationTransport {
 pub struct AppRuntime {
     operations: OperationRegistry,
     data_dir: PathBuf,
-    engines_dir: PathBuf,
     catalog: EngineCatalog,
     installer: Arc<EngineInstaller>,
     sqlite: Arc<SqliteStore>,
@@ -95,18 +92,22 @@ impl AppRuntime {
             .unwrap_or_default();
         let uv_provider: Arc<dyn UvProvider> =
             Arc::new(GithubUvProvider::new().map_err(|error| error.to_string())?);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let secrets: Arc<dyn SecretStore> = Arc::new(hinomo_runtime::keyring::OsSecretStore);
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
         let transport: Arc<dyn TranslationTransport> = Arc::new(
             OpenAiTransport::new(secrets.clone(), Duration::from_secs(60))
                 .map_err(|error| error.to_string())?,
         );
+        #[cfg(target_os = "macos")]
+        let gpu = hinomo_runtime::supervisor::apple::AppleSilicon::default();
+        #[cfg(not(target_os = "macos"))]
+        let gpu = hinomo_runtime::supervisor::NvidiaSmi::default();
         Self::new_with_services(
             data_dir,
             engines_dir,
-            Arc::new(NvidiaSmi::default()),
+            Arc::new(gpu),
             uv_provider,
             media_tools,
             None,
@@ -148,12 +149,12 @@ impl AppRuntime {
     ) -> Result<Self, String> {
         let data_dir = std::path::absolute(data_dir).map_err(|error| error.to_string())?;
         fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
-        let catalog = EngineCatalog::builtin().map_err(|error| error.to_string())?;
-        let installer_catalog = EngineCatalog::builtin().map_err(|error| error.to_string())?;
+        let catalog =
+            EngineCatalog::for_backend(gpu_monitor.backend()).map_err(|error| error.to_string())?;
         let installer = Arc::new(EngineInstaller::new(
             data_dir.join("engines-env"),
             &engines_dir,
-            installer_catalog,
+            catalog.clone(),
             uv_provider,
         ));
         let sqlite = Arc::new(
@@ -182,7 +183,6 @@ impl AppRuntime {
 
         Ok(Self {
             data_dir,
-            engines_dir,
             catalog,
             operations: OperationRegistry::default(),
             installer,
@@ -214,6 +214,43 @@ impl AppRuntime {
         self.scheduler.media_tools()
     }
 
+    fn apple_mps(&self) -> bool {
+        self.catalog.backend() == ComputeBackend::AppleMps
+    }
+
+    fn validate_video_tools(
+        &self,
+        codec: Option<hinomo_media::VideoCodec>,
+        needs_h264: bool,
+    ) -> Result<(), String> {
+        if self.apple_mps() {
+            let tools = self.current_media_tools();
+            if !tools.has_valid_ffprobe() {
+                return Err("FFprobe unavailable. Install FFmpeg and recheck in Settings.".into());
+            }
+            let codecs = tools.supported_codecs();
+            // Both kukkiri adapters need the temporary H.264 pass even for HEVC exports.
+            if needs_h264 && !codecs.contains(&hinomo_media::VideoCodec::H264) {
+                return Err(
+                    "kukkiri requires FFmpeg with H.264 VideoToolbox hardware encoding".into(),
+                );
+            }
+            if let Some(codec) = codec.filter(|codec| !codecs.contains(codec)) {
+                return Err(format!(
+                    "{} hardware encoding is unavailable on this Mac",
+                    codec.codec_name()
+                ));
+            }
+            if codecs.is_empty() {
+                return Err("No VideoToolbox hardware encoder available".into());
+            }
+            self.gpu_monitor
+                .unified_memory_ready()
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn set_media_tools(&self, tools: MediaTools) {
         self.scheduler.set_media_tools(tools);
     }
@@ -223,12 +260,8 @@ impl AppRuntime {
         let app_dir = env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf));
-        let status = detect_ffmpeg_status(app_dir.as_deref(), &self.data_dir, None);
-        if status.available {
-            if let (Some(ff), Some(fp)) = (&status.ffmpeg_path, &status.ffprobe_path) {
-                self.set_media_tools(MediaTools::new(ff, fp));
-            }
-        }
+        let (status, tools) = detect_with_tools(app_dir.as_deref(), &self.data_dir, None);
+        self.set_media_tools(tools.unwrap_or_default());
         status
     }
 
@@ -245,12 +278,26 @@ impl AppRuntime {
     }
 
     fn engine_env(&self) -> BTreeMap<OsString, OsString> {
-        let mut vars = BTreeMap::from([(
-            OsString::from("HINOMO_DATA_DIR"),
-            self.data_dir.as_os_str().to_owned(),
-        )]);
-        if let Some(bin_dir) = self.current_media_tools().bin_dir() {
+        // The Python weight manager rejects symlinks, including macOS /var and /tmp aliases.
+        let data_dir = if self.apple_mps() {
+            self.data_dir
+                .canonicalize()
+                .unwrap_or_else(|_| self.data_dir.clone())
+        } else {
+            self.data_dir.clone()
+        };
+        let mut vars =
+            BTreeMap::from([(OsString::from("HINOMO_DATA_DIR"), data_dir.into_os_string())]);
+        let tools = self.current_media_tools();
+        if let Some(bin_dir) = tools.bin_dir() {
             let mut paths = vec![bin_dir.to_path_buf()];
+            if let Some(dir) = tools
+                .ffprobe_path()
+                .parent()
+                .filter(|dir| dir.is_absolute() && *dir != bin_dir)
+            {
+                paths.push(dir.to_owned());
+            }
             if let Some(existing) = env::var_os("PATH") {
                 paths.extend(env::split_paths(&existing));
             }

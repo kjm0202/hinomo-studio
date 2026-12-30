@@ -537,6 +537,10 @@ impl Default for OomBackoffPolicy {
 impl OomBackoffPolicy {
     pub fn for_engine(engine_id: &str) -> Self {
         match engine_id {
+            "upscale-flashvsr-plus" => Self {
+                min_tile_size: 128,
+                ..Self::default()
+            },
             "upscale-tspan" => Self {
                 batch_constraint: BatchConstraint::Any,
                 min_tile_size: 64,
@@ -989,6 +993,31 @@ mod tests {
             ),
             OomDecision::Fail
         );
+    }
+
+    #[test]
+    fn flashvsr_oom_backoff_respects_tile_floor_for_new_and_resumed_jobs() {
+        let engine = "upscale-flashvsr-plus";
+        let params = |tile_size| OomParameters {
+            tile_size: Some(tile_size),
+            ..Default::default()
+        };
+        for policy in [
+            OomBackoffPolicy::for_engine(engine),
+            // Older jobs may have no stored tile minimum.
+            OomBackoffPolicy::default().with_engine_floor(engine),
+        ] {
+            assert_eq!(policy.after_oom(1, params(128)), OomDecision::Fail);
+            for (tile, reduced) in [(192, 128), (256, 128), (384, 192), (512, 256)] {
+                assert_eq!(
+                    policy.after_oom(1, params(tile)),
+                    OomDecision::Retry(OomBackoffDelta {
+                        before: params(tile),
+                        after: params(reduced),
+                    })
+                );
+            }
+        }
     }
 
     #[test]

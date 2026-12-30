@@ -27,8 +27,15 @@ export function runDisabled(isProbing: boolean, isSubmittingJob: boolean) {
   return isProbing || isSubmittingJob;
 }
 
-export function previewDisabled(isRunningPreview: boolean, hasRunningJob: boolean) {
-  return isRunningPreview || hasRunningJob;
+export function previewButtonState(
+  isRunningPreview: boolean, hasRunningJob: boolean, needsVideoStage: boolean,
+  blockReason?: "macLtxBlocked" | "macSeed7Blocked" | "macCheckingEngines" | "macEngineCheckFailed",
+) {
+  if (blockReason) return { disabled: true, reason: blockReason };
+  return {
+    disabled: isRunningPreview || hasRunningJob || needsVideoStage,
+    reason: hasRunningJob ? "busy" as const : needsVideoStage ? "noPreviewVideo" as const : undefined,
+  };
 }
 
 export function pipelineError({

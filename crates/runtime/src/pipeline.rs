@@ -14,7 +14,7 @@ use hinomo_core::{
     },
     ipc::RunSpec,
 };
-use hinomo_media::{ArtifactExpectation, MediaError, MediaTools};
+use hinomo_media::{ArtifactExpectation, MediaCommand, MediaError, MediaInfo, MediaTools};
 use serde_json::{json, Map, Value};
 use std::{
     collections::HashMap,
@@ -58,11 +58,13 @@ pub struct PreviewStagesRequest {
 pub const WATERMARK_LAMA_ENGINE_ID: &str = "watermark-lama";
 pub const WATERMARK_DIFFUERASER_ENGINE_ID: &str = "watermark-diffueraser";
 pub const MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID: &str = "mosaic-kukkiri-kiyo-v4";
+pub const MOSAIC_LADA_ENGINE_ID: &str = "mosaic-lada-basicvsrpp";
 pub const MOSAIC_KUKKIRI_LTX_ENGINE_ID: &str = "mosaic-kukkiri-kiyo-ltx-v12";
 pub const UPSCALE_TSPAN_ENGINE_ID: &str = "upscale-tspan";
 pub const UPSCALE_SEEDVR2_3B_ENGINE_ID: &str = "upscale-seedvr2-3b";
 pub const UPSCALE_SEEDVR2_7B_ENGINE_ID: &str = "upscale-seedvr2-7b";
 pub const STT_KOTOBA_WHISPER_ENGINE_ID: &str = "stt-kotoba-whisper";
+pub const KOTOBA_MPS_MODEL_ID: &str = "kotoba-tech/kotoba-whisper-v2.0";
 pub const STT_WHISPERX_ENGINE_ID: &str = "stt-whisperx";
 
 #[derive(Debug, Error)]
@@ -381,7 +383,7 @@ pub struct UpscaleSize {
 }
 
 impl UpscaleSize {
-    fn from_params(params: &Map<String, Value>) -> Result<Option<Self>, PipelineError> {
+    pub(crate) fn from_params(params: &Map<String, Value>) -> Result<Option<Self>, PipelineError> {
         params
             .get("output_size")
             .map(|value| {
@@ -829,7 +831,62 @@ pub fn resolve_video_params(
         .and_then(|e| serde_json::to_value(&e.default_params).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    if let Some(tier) = tier {
+    if catalog.backend() == crate::catalog::ComputeBackend::AppleMps {
+        // Saved CUDA presets cannot override the verified Apple GPU settings.
+        if id == WATERMARK_DIFFUERASER_ENGINE_ID
+            && options
+                .iter()
+                .any(|(key, value)| params.get(key).is_some_and(|default| value != default))
+        {
+            return Err(PipelineError::InvalidParams(
+                "DiffuEraser on Apple Silicon requires the 22-frame PCM 2-step preset",
+            ));
+        }
+        if id == MOSAIC_KUKKIRI_LTX_ENGINE_ID {
+            for (key, value) in options {
+                match key.as_str() {
+                    "staged_mode" if value == "auto" => continue,
+                    "sensitivity" if matches!(value.as_str(), Some("low" | "medium" | "high")) => {}
+                    "allow_download" | "skip_check" if value.is_boolean() => {}
+                    "device" if value == "auto" => {}
+                    _ if params.get(key) == Some(value) => continue,
+                    _ => return Err(PipelineError::InvalidParams(
+                        "kiyo-ltx on Apple Silicon requires single-pass restoration with automatic device selection",
+                    )),
+                }
+                params.insert(key.clone(), value.clone());
+            }
+            return Ok(params);
+        }
+        if matches!(
+            id,
+            UPSCALE_SEEDVR2_3B_ENGINE_ID
+                | UPSCALE_SEEDVR2_7B_ENGINE_ID
+                | UPSCALE_FLASHVSR_PLUS_ENGINE_ID
+        ) && options.iter().any(|(key, value)| {
+            // The desktop accepts fractional scales and sends 2 as 2.0.
+            // The catalog and existing checkpoints store the same preset as 2.
+            if key == "scale" {
+                return value.as_f64() != params.get(key).and_then(Value::as_f64);
+            }
+            // Earlier Mac builds saved color_fix=false. Resuming those jobs
+            // must reproduce their plan even when new jobs use correction.
+            if id == UPSCALE_FLASHVSR_PLUS_ENGINE_ID && key == "color_fix" {
+                return !value.is_boolean();
+            }
+            key == "output_size"
+                || key != "dry_run_upscale"
+                    && params.get(key).is_some_and(|default| value != default)
+        }) {
+            return Err(PipelineError::InvalidParams(
+                if id == UPSCALE_FLASHVSR_PLUS_ENGINE_ID {
+                    "FlashVSR+ on Apple Silicon requires the 2x Turbo SDPA preset with 128-pixel tiles"
+                } else {
+                    "SeedVR2 on Apple Silicon requires the 2x FP16 SDPA preset with batch size 1 and no swap"
+                },
+            ));
+        }
+    } else if let Some(tier) = tier {
         params.extend(recommended_params(id, tier));
     }
     params.extend(options.clone());
@@ -886,6 +943,16 @@ pub(crate) fn video_artifact_validation(
 }
 
 pub fn build_video_pipeline_job(spec: VideoPipelineJobSpec) -> Result<JobRequest, PipelineError> {
+    let catalog = EngineCatalog::builtin()
+        .map_err(|_| PipelineError::InvalidStagePlan("built-in Engine catalog unavailable"))?;
+    build_video_pipeline_job_with_catalog(spec, &catalog)
+}
+
+/// Keep the same execution backend from validation through the final stage plan.
+pub fn build_video_pipeline_job_with_catalog(
+    spec: VideoPipelineJobSpec,
+    catalog: &EngineCatalog,
+) -> Result<JobRequest, PipelineError> {
     let order = spec.stage_order.stages();
     if order.is_empty() {
         return Err(PipelineError::InvalidStagePlan(
@@ -898,8 +965,6 @@ pub fn build_video_pipeline_job(spec: VideoPipelineJobSpec) -> Result<JobRequest
         ));
     }
 
-    let catalog = EngineCatalog::builtin()
-        .map_err(|_| PipelineError::InvalidStagePlan("built-in Engine catalog unavailable"))?;
     let mut by_stage: HashMap<Stage, VideoStageSpec> = HashMap::with_capacity(spec.stages.len());
     for stage_spec in spec.stages {
         if !stage_spec.stage.is_video() {
@@ -934,7 +999,7 @@ pub fn build_video_pipeline_job(spec: VideoPipelineJobSpec) -> Result<JobRequest
                 "missing Stage spec for Stage Order entry",
             ))?;
         let merged_params = resolve_video_params(
-            &catalog,
+            catalog,
             &stage_spec.engine_id,
             spec.hardware_tier,
             &stage_spec.params,
@@ -1014,6 +1079,14 @@ impl SttEngineParams {
         }
     }
 
+    pub fn kotoba_whisper_mps() -> Self {
+        Self {
+            device: "mps".into(),
+            model_id: KOTOBA_MPS_MODEL_ID.into(),
+            ..Self::kotoba_whisper()
+        }
+    }
+
     pub fn whisperx() -> Self {
         Self {
             engine_id: STT_WHISPERX_ENGINE_ID.into(),
@@ -1028,6 +1101,13 @@ impl SttEngineParams {
         }
     }
 
+    pub fn whisperx_mps() -> Self {
+        Self {
+            device: "mps".into(),
+            ..Self::whisperx()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), PipelineError> {
         if !matches!(
             self.engine_id.as_str(),
@@ -1037,7 +1117,30 @@ impl SttEngineParams {
                 "STT engine_id must be stt-kotoba-whisper or stt-whisperx",
             ));
         }
-        if !matches!(self.device.as_str(), "auto" | "cuda" | "cpu") {
+        if self.device == "mps" {
+            let supported = match self.engine_id.as_str() {
+                STT_KOTOBA_WHISPER_ENGINE_ID => {
+                    self.model_id == KOTOBA_MPS_MODEL_ID
+                        && self.language == "ja"
+                        && self.vad_method.is_none()
+                        && self.diarize.is_none()
+                }
+                STT_WHISPERX_ENGINE_ID => {
+                    self.model_id == "large-v3"
+                        && (self.language == "auto"
+                            || ((2..=3).contains(&self.language.len())
+                                && self.language.bytes().all(|b| b.is_ascii_lowercase())))
+                        && self.vad_method.as_deref() == Some("silero")
+                        && self.diarize == Some(false)
+                }
+                _ => false,
+            };
+            if !supported || self.compute_type != "float16" {
+                return Err(PipelineError::InvalidParams(
+                    "Apple MPS requires FP16 and either Japanese Kotoba-Whisper v2.0 or WhisperX large-v3 with a language code or auto, Silero and no diarization",
+                ));
+            }
+        } else if !matches!(self.device.as_str(), "auto" | "cuda" | "cpu") {
             return Err(PipelineError::InvalidParams(
                 "STT device must be auto, cuda or cpu",
             ));
@@ -1307,21 +1410,123 @@ pub(crate) async fn run_preview_sample(
     extracted
 }
 
-fn frame_offsets(duration_seconds: f64, range: ClipRange, frame_count: usize) -> Vec<u64> {
-    let max_offset_ms = ((duration_seconds * 1000.0).floor() as u64)
-        .min(range.duration_ms())
-        .saturating_sub(50);
-    if frame_count <= 1 || max_offset_ms == 0 {
-        vec![max_offset_ms / 2]
+fn preview_probe(tools: &MediaTools, after_path: &Path) -> MediaCommand {
+    // Only inspect packets in the short FFV1 preview, never the whole source.
+    let mut probe = tools.probe_command(after_path);
+    probe.args.splice(
+        0..0,
+        ["-select_streams", "v:0", "-show_entries", "packet=pts_time"].map(Into::into),
+    );
+    probe
+}
+
+#[derive(Debug, PartialEq)]
+struct PreviewPoint {
+    timestamp_ms: u64,
+    offset_ms: u64,
+    skip_frames: usize,
+}
+
+fn preview_plan(
+    probe: &[u8],
+    range: ClipRange,
+    frame_count: usize,
+) -> Result<(MediaInfo, Vec<PreviewPoint>), MediaError> {
+    let info = hinomo_media::parse_ffprobe(probe)?;
+    let probe: Value = serde_json::from_slice(probe)?;
+    let mut pts = Vec::new();
+    if let Some(packets) = probe["packets"].as_array() {
+        for packet in packets {
+            let seconds = packet["pts_time"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .ok_or(MediaError::InvalidTiming)?;
+            let ms = (seconds * 1000.0).round() as u64;
+            if ms < range.duration_ms() {
+                pts.push(ms);
+            }
+        }
+    }
+    let points = frame_offsets(&info, range, frame_count, &pts)?;
+    Ok((info, points))
+}
+
+fn frame_offsets(
+    info: &MediaInfo,
+    range: ClipRange,
+    frame_count: usize,
+    pts: &[u64],
+) -> Result<Vec<PreviewPoint>, MediaError> {
+    let rate = info.frame_rate;
+    let numerator = u128::from(rate.numerator);
+    let period = 1000 * u128::from(rate.denominator);
+    let first_at = |ms: u64| (u128::from(ms) * numerator).div_ceil(period);
+    let timestamp = |frame: u128| (frame * period / numerator) as u64;
+    let first = first_at(range.start_ms());
+    let in_range = first_at(range.end_ms()) - first;
+    let available = if pts.is_empty() {
+        // Some probes return only stream metadata.
+        let encoded = (info.duration_seconds * f64::from(rate.numerator)
+            / f64::from(rate.denominator))
+        .round() as u128;
+        encoded.min(in_range) as usize
     } else {
-        (0..frame_count)
-            .map(|index| (max_offset_ms * index as u64) / (frame_count as u64 - 1))
-            .collect()
+        pts.len()
+    };
+    if available == 0 {
+        return Err(MediaError::InvalidTiming);
+    }
+    // Matroska rounds fractional frame times to milliseconds. For irregular
+    // timestamps, match by ordinal starting at the clip's first decoded frame.
+    let irregular = (available as u128) > in_range
+        || pts
+            .iter()
+            .enumerate()
+            .any(|(i, &ms)| ms.abs_diff(timestamp(i as u128)) > 1);
+    let samples = frame_count.clamp(1, available);
+    Ok((0..samples)
+        .map(|index| {
+            let offset = if samples == 1 {
+                available / 2
+            } else {
+                ((available - 1) * index + (samples - 1) / 2) / (samples - 1)
+            };
+            let offset_ms = pts
+                .get(offset)
+                .copied()
+                .unwrap_or_else(|| timestamp(offset as u128));
+            PreviewPoint {
+                timestamp_ms: if irregular {
+                    range.start_ms() + offset_ms
+                } else {
+                    timestamp(first + offset as u128)
+                },
+                offset_ms,
+                skip_frames: if irregular { offset } else { 0 },
+            }
+        })
+        .collect())
+}
+
+impl PreviewPoint {
+    fn before_command(
+        &self,
+        tools: &MediaTools,
+        path: &Path,
+        range: ClipRange,
+    ) -> Result<MediaCommand, MediaError> {
+        let seek = if self.skip_frames == 0 {
+            self.timestamp_ms
+        } else {
+            range.start_ms()
+        };
+        tools.preview_frame_png_command(path, seek, self.skip_frames)
     }
 }
 
 async fn preview_bytes(
-    command: hinomo_media::MediaCommand,
+    command: MediaCommand,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, PipelineError> {
     let output = crate::supervisor::preview_output(command, cancel)
@@ -1334,15 +1539,10 @@ async fn preview_bytes(
 }
 
 async fn preview_png(
-    tools: &MediaTools,
-    source: &Path,
-    timestamp: u64,
+    command: MediaCommand,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, PipelineError> {
-    let mut bytes = preview_bytes(tools.frame_png_command(source, timestamp)?, cancel).await?;
-    if bytes.is_empty() && timestamp > 0 {
-        bytes = preview_bytes(tools.frame_png_command(source, 0)?, cancel).await?;
-    }
+    let bytes = preview_bytes(command, cancel).await?;
     Ok(MediaTools::validate_frame_png(bytes)?)
 }
 
@@ -1354,16 +1554,19 @@ pub(crate) async fn extract_preview_pairs_cancellable(
     frame_count: usize,
     cancel: &CancellationToken,
 ) -> Result<PreviewSampleResult, PipelineError> {
-    let probe = preview_bytes(tools.probe_command(after_path), cancel).await?;
-    let info = hinomo_media::parse_ffprobe(&probe)?;
-    let offsets = frame_offsets(info.duration_seconds, range, frame_count);
-    let mut frames = Vec::with_capacity(offsets.len());
-    for offset_ms in offsets {
-        let timestamp_ms = range.start_ms() + offset_ms;
-        let before_png = preview_png(tools, source_path, timestamp_ms, cancel).await?;
-        let after_png = preview_png(tools, after_path, offset_ms, cancel).await?;
+    let probe = preview_bytes(preview_probe(tools, after_path), cancel).await?;
+    let (info, points) = preview_plan(&probe, range, frame_count)?;
+    let mut frames = Vec::with_capacity(points.len());
+    for point in points {
+        let before_png =
+            preview_png(point.before_command(tools, source_path, range)?, cancel).await?;
+        let after_png = preview_png(
+            tools.frame_png_command(after_path, point.offset_ms)?,
+            cancel,
+        )
+        .await?;
         frames.push(PreviewFramePair {
-            timestamp_ms,
+            timestamp_ms: point.timestamp_ms,
             before_png,
             after_png,
         });
@@ -1387,15 +1590,17 @@ pub(crate) fn extract_preview_pairs(
     range: ClipRange,
     frame_count: usize,
 ) -> Result<PreviewSampleResult, PipelineError> {
-    let after_info = tools.probe(after_path)?;
-    let offsets = frame_offsets(after_info.duration_seconds, range, frame_count);
-    let mut frames = Vec::with_capacity(offsets.len());
-    for offset_ms in offsets {
-        let timestamp_ms = range.start_ms() + offset_ms;
-        let before_png = tools.extract_frame_png(source_path, timestamp_ms)?;
-        let after_png = tools.extract_frame_png(after_path, offset_ms)?;
+    let probe = preview_probe(tools, after_path).output()?;
+    let (after_info, points) = preview_plan(&probe.stdout, range, frame_count)?;
+    let mut frames = Vec::with_capacity(points.len());
+    // Standalone thumbnails can fall back to frame zero. A comparison must
+    // fail if either seek misses, or it could silently compare unrelated frames.
+    let png = |cmd: MediaCommand| MediaTools::validate_frame_png(cmd.output()?.stdout);
+    for point in points {
+        let before_png = png(point.before_command(tools, source_path, range)?)?;
+        let after_png = png(tools.frame_png_command(after_path, point.offset_ms)?)?;
         frames.push(PreviewFramePair {
-            timestamp_ms,
+            timestamp_ms: point.timestamp_ms,
             before_png,
             after_png,
         });
@@ -1445,6 +1650,322 @@ mod tests {
                 Err(PipelineError::InvalidParams(_))
             ));
         }
+    }
+
+    #[test]
+    fn preview_uses_packet_times_and_source_order_for_irregular_frames() {
+        let probe = br#"{
+            "streams":[{"codec_type":"video","codec_name":"ffv1","width":16,"height":16,"avg_frame_rate":"10/1"}],
+            "format":{"duration":"1.055"},
+            "packets":[{"pts_time":"0.000"},{"pts_time":"0.290"},{"pts_time":"0.430"},{"pts_time":"1.022"}]
+        }"#;
+        let range = ClipRange::new(1500, 2555).unwrap();
+        let (_, points) = preview_plan(probe, range, 3).unwrap();
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[1].offset_ms, 430);
+        let last = &points[2];
+        assert_eq!(last.timestamp_ms, 2522);
+        assert_eq!(last.offset_ms, 1022);
+        let cmd = last
+            .before_command(&MediaTools::default(), Path::new("source.mkv"), range)
+            .unwrap();
+        let args: Vec<_> = cmd.args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["-ss", "1.500"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-vf", "trim=start_frame=3"]));
+    }
+
+    #[test]
+    fn preview_offsets_follow_actual_frame_intervals() {
+        let mut info = hinomo_media::MediaInfo {
+            width: 16,
+            height: 16,
+            frame_rate: hinomo_media::FrameRate {
+                numerator: 1,
+                denominator: 1,
+            },
+            duration_seconds: 1.0,
+            video_codec: "ffv1".into(),
+            audio_codecs: vec![],
+            subtitle_codecs: vec![],
+        };
+        let offsets = |info: &MediaInfo, range, count| {
+            frame_offsets(info, range, count, &[])
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.timestamp_ms, p.offset_ms))
+                .collect::<Vec<_>>()
+        };
+        let range = ClipRange::new(1000, 2000).unwrap();
+        for (fps, last_ms) in [(1, 0), (2, 500), (3, 666), (4, 750)] {
+            info.frame_rate.numerator = fps;
+            let offsets = offsets(&info, range, 5);
+            assert_eq!(offsets.len(), fps as usize);
+            assert_eq!(offsets[0], (1000, 0));
+            assert_eq!(offsets.last(), Some(&(1000 + last_ms, last_ms)));
+        }
+        assert_eq!(offsets(&info, range, 1), [(1500, 500)]);
+        info.frame_rate = hinomo_media::FrameRate {
+            numerator: 30000,
+            denominator: 1001,
+        };
+        info.duration_seconds = 1.001;
+        let range = ClipRange::new(1001, 2002).unwrap();
+        assert_eq!(offsets(&info, range, 2), [(1001, 0), (1968, 967)]);
+    }
+
+    #[tokio::test]
+    async fn preview_pairs_match_last_frame_of_nonzero_low_fps_clip() {
+        let tools = MediaTools::default();
+        if tools.probe_version().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.y4m");
+        let after = dir.path().join("after.y4m");
+        // Uncompressed, distinct frames. The first PTS at or after 1.1s is 1.25s.
+        let write_frames = |path: &Path, indices: std::ops::Range<u8>| {
+            let mut video = b"YUV4MPEG2 W16 H16 F4:1 Ip A1:1 C420jpeg\n".to_vec();
+            for i in indices {
+                video.extend_from_slice(b"FRAME\n");
+                video.extend_from_slice(&[20 + 10 * i; 256]);
+                video.extend_from_slice(&[128; 128]);
+            }
+            std::fs::write(path, video).unwrap();
+        };
+        write_frames(&source, 0..12);
+        write_frames(&after, 5..9);
+        let range = ClipRange::new(1100, 2100).unwrap();
+        let sync = extract_preview_pairs(&tools, &source, &after, range, 2).unwrap();
+        let cancel = CancellationToken::new();
+        let cancellable =
+            extract_preview_pairs_cancellable(&tools, &source, &after, range, 2, &cancel)
+                .await
+                .unwrap();
+        for result in [sync, cancellable] {
+            let frames = result.frames;
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].timestamp_ms, 1250);
+            assert_eq!(frames[1].timestamp_ms, 2000);
+            assert_ne!(frames[0].after_png, frames[1].after_png);
+            for frame in frames {
+                assert_eq!(frame.before_png, frame.after_png);
+            }
+        }
+        // A truncated source must not replace the missing last frame with frame zero.
+        write_frames(&source, 0..8);
+        assert!(extract_preview_pairs(&tools, &source, &after, range, 2).is_err());
+        assert!(
+            extract_preview_pairs_cancellable(&tools, &source, &after, range, 2, &cancel)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn apple_diffueraser_uses_its_temporal_preset_with_external_weights() {
+        let catalog = EngineCatalog::for_backend(crate::catalog::ComputeBackend::AppleMps).unwrap();
+        let resolve = |opts: Value| {
+            resolve_video_params(
+                &catalog,
+                WATERMARK_DIFFUERASER_ENGINE_ID,
+                Some(HardwareTier::Below8Gb),
+                opts.as_object().unwrap(),
+            )
+        };
+        let params = resolve(json!({
+            "mask_regions":[[0.25, 0.3, 0.2, 0.1]], "model_path":"/models/video", "allow_download":false
+        })).unwrap();
+        assert_eq!(params["device"], "mps");
+        assert_eq!(params["crop_padding"], 0);
+        assert_eq!(params["chunk_frames"], 22);
+        assert_eq!(params["max_img_size"], 512);
+        assert_eq!(params["num_inference_steps"], 2);
+        assert_eq!(params["model_path"], "/models/video");
+        assert_eq!(params["allow_download"], false);
+        assert_eq!(resolve(Value::Object(params.clone())).unwrap(), params);
+        for invalid in [
+            json!({"chunk_frames":16}),
+            json!({"max_img_size":960}),
+            json!({"device":"cpu"}),
+            json!({"num_inference_steps":4}),
+            json!({"crop_padding":64}),
+            json!({"dry_run_inpaint":true}),
+        ] {
+            assert!(resolve(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn apple_ltx_keeps_single_pass_and_rejects_cuda_or_checkpoint_options() {
+        let catalog = EngineCatalog::for_backend(crate::catalog::ComputeBackend::AppleMps).unwrap();
+        let resolve = |options: Value| {
+            resolve_video_params(
+                &catalog,
+                MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+                Some(HardwareTier::Below8Gb),
+                options.as_object().unwrap(),
+            )
+        };
+        let params =
+            resolve(json!({"staged_mode":"auto", "allow_download":false, "sensitivity":"medium"}))
+                .unwrap();
+        assert_eq!(params["staged_mode"], "single");
+        assert_eq!(params["staged_passes"], 1);
+        assert_eq!(params["allow_download"], false);
+        assert_eq!(params["sensitivity"], "medium");
+        assert_eq!(
+            resolve(json!({"skip_check":true})).unwrap()["skip_check"],
+            true
+        );
+        assert!(!params.contains_key("min_free_vram_mb"));
+        assert_eq!(resolve(Value::Object(params.clone())).unwrap(), params);
+        for invalid in [
+            json!({"staged_mode":"staged"}),
+            json!({"staged_passes":3}),
+            json!({"min_free_vram_mb":7680}),
+            json!({"device":"cuda"}),
+            json!({"dry_run_restore":true}),
+            json!({"skip_check":"true"}),
+            json!({"model":"kiyo-v4"}),
+            json!({"resume_job_dir":"old"}),
+            json!({"allow_download":"false"}),
+            json!({"sensitivity":"invalid"}),
+        ] {
+            assert!(resolve(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn apple_custom_output_is_limited_to_tspan() {
+        let catalog = EngineCatalog::for_backend(crate::catalog::ComputeBackend::AppleMps).unwrap();
+        for options in [
+            json!({"output_size":{"width":1920,"height":1080}}),
+            json!({"scale":1.5}),
+            json!({"scale":3}),
+            json!({"scale":4}),
+        ] {
+            let resolve =
+                |id| resolve_video_params(&catalog, id, None, options.as_object().unwrap());
+            let params = resolve(UPSCALE_TSPAN_ENGINE_ID).unwrap();
+            for (key, value) in options.as_object().unwrap() {
+                assert_eq!(&params[key], value);
+            }
+            assert!(resolve(UPSCALE_FLASHVSR_PLUS_ENGINE_ID).is_err());
+            assert!(resolve(UPSCALE_SEEDVR2_3B_ENGINE_ID).is_err());
+        }
+    }
+
+    #[test]
+    fn apple_seedvr2_keeps_verified_limits_even_with_a_saved_cuda_tier() {
+        let catalog = EngineCatalog::for_backend(crate::catalog::ComputeBackend::AppleMps).unwrap();
+        for id in [UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID] {
+            let resolve = |options: &Map<String, Value>| {
+                resolve_video_params(&catalog, id, Some(HardwareTier::Below8Gb), options)
+            };
+            let params = resolve(&Map::new()).unwrap();
+            for (key, expected) in [
+                ("precision", json!("fp16")),
+                ("attention", json!("sdpa")),
+                ("device", json!("mps")),
+                ("color_correction", json!("none")),
+                ("batch_size", json!(1)),
+                ("blocks_to_swap", json!(0)),
+                ("vae_encode_tile_size", json!(128)),
+                ("vae_decode_tile_size", json!(128)),
+                ("vae_overlap", json!(32)),
+                ("scale", json!(2)),
+            ] {
+                assert_eq!(params[key], expected, "{key}");
+            }
+            assert!(!params.contains_key("hardware_tier_gb"));
+            assert_eq!(resolve(&params).unwrap(), params);
+            for (key, value) in [
+                ("precision", json!("fp8")),
+                ("attention", json!("flash_attn")),
+                ("device", json!("cpu")),
+                ("scale", json!(4)),
+                ("batch_size", json!(5)),
+                ("blocks_to_swap", json!(8)),
+                ("vae_decode_tile_size", json!(512)),
+            ] {
+                let mut options = Map::new();
+                options.insert(key.into(), value);
+                assert!(resolve(&options).is_err(), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn apple_flashvsr_accepts_only_the_verified_turbo_settings() {
+        let catalog = EngineCatalog::for_backend(crate::catalog::ComputeBackend::AppleMps).unwrap();
+        let resolve = |options: Value| {
+            resolve_video_params(
+                &catalog,
+                UPSCALE_FLASHVSR_PLUS_ENGINE_ID,
+                None,
+                options.as_object().unwrap(),
+            )
+        };
+        let submitted = json!({
+            "mode":"tiny", "attention":"sdpa", "scale":2, "tile_size":128, "tile_overlap":8,
+            "sparse_ratio":2.0, "local_range":11, "color_fix":true, "dry_run_upscale":false
+        });
+        assert_eq!(resolve(submitted).unwrap(), resolve(json!({})).unwrap());
+        let mut saved = resolve(json!({})).unwrap();
+        saved.insert("color_fix".into(), json!(false));
+        assert_eq!(resolve(Value::Object(saved.clone())).unwrap(), saved);
+        for invalid in [
+            json!({"mode":"full"}),
+            json!({"mode":"tiny-long"}),
+            json!({"scale":4}),
+            json!({"attention":"flash_attn"}),
+            json!({"color_fix":"false"}),
+            json!({"color_fix":0}),
+            json!({"tile_size":512}),
+            json!({"sparse_ratio":0.5}),
+            json!({"device":"cpu"}),
+        ] {
+            assert!(resolve(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn apple_speech_supports_multilingual_whisperx_and_japanese_kotoba() {
+        for mut params in [
+            SttEngineParams::kotoba_whisper_mps(),
+            SttEngineParams::whisperx_mps(),
+        ] {
+            let ipc = params.to_ipc_params().unwrap();
+            assert_eq!(ipc["device"], "mps");
+            assert_eq!(ipc["language"], "ja");
+            assert_eq!(ipc["compute_type"], "float16");
+            for lang in ["en", "ko", "zh", "de", "yue", "auto"] {
+                params.language = lang.into();
+                if params.engine_id == STT_WHISPERX_ENGINE_ID {
+                    assert_eq!(params.to_ipc_params().unwrap()["language"], lang);
+                } else {
+                    assert!(params.validate().is_err());
+                }
+            }
+            for invalid in ["", "EN!", "../ja", "auto ", "unknown"] {
+                params.language = invalid.into();
+                assert!(params.validate().is_err());
+            }
+            params.language = "ja".into();
+            params.compute_type = "float32".into();
+            assert!(params.validate().is_err());
+        }
+        let mut whisperx = SttEngineParams::whisperx_mps();
+        whisperx.vad_method = Some("pyannote".into());
+        assert!(whisperx.validate().is_err());
+        whisperx.vad_method = Some("silero".into());
+        whisperx.diarize = Some(true);
+        assert!(whisperx.validate().is_err());
+        whisperx.diarize = Some(false);
+        whisperx.model_id = "unverified".into();
+        assert!(whisperx.validate().is_err());
     }
 
     #[test]

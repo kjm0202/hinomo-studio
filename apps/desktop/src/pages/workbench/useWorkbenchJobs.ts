@@ -1,4 +1,5 @@
 import { trackQueue, isTerminalJobState } from "../../lib/jobState";
+import { useTranslation } from "../../lib/language";
 import { useEffect, useMemo, useState } from "react";
 import { cancelJob, resumeJob } from "../../lib/tauriBridge";
 import type { JobSummary } from "../../lib/types";
@@ -18,6 +19,7 @@ export function useWorkbenchJobs({
     showToast, powerAction, onlyIfAllSucceeded,
   } = power;
 
+  const t = useTranslation();
   const [pendingQueue, setPendingQueue] = useState<{ ids: string[]; failed: boolean } | null>(null);
   const [powerError, setPowerError] = useState(false);
   const [isSubmittingJob, setIsSubmittingJob] = useState(false);
@@ -100,7 +102,7 @@ export function useWorkbenchJobs({
       const resumed = await resumeJob(jobId);
       registerResumedJob(resumed);
       showToast({
-        body: `Resumed Job ${resumed.id} skipping ${resumed.completed_stages.length} completed stage(s).`,
+        body: `${t("checkingSavedStages")} · ${resumed.id}`,
         uniqueID: `job-resume-${resumed.id}`,
       });
     } catch (error) {

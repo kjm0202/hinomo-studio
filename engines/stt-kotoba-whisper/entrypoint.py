@@ -1,4 +1,4 @@
-"""stt-kotoba-whisper Engine: faster-whisper speech recognition outputting SubtitleTrack JSON (IPC v1)."""
+"""Kotoba-Whisper speech recognition producing SubtitleTrack JSON (IPC v1)."""
 
 import sys
 from pathlib import Path
@@ -8,11 +8,13 @@ import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every n
 
 import json  # noqa: E402
 import math  # noqa: E402
+import os  # noqa: E402
 import tempfile  # noqa: E402
 
 DEVICES = ("auto", "cuda", "cpu")
 COMPUTE_TYPES = ("float16", "int8", "int8_float16", "float32", "default")
 DEFAULT_MODEL_ID = "kotoba-tech/kotoba-whisper-v2.0-faster"
+APPLE_MODEL_ID = "kotoba-tech/kotoba-whisper-v2.0"
 DEFAULT_LANGUAGE = "ja"
 DEFAULT_DEVICE = "cuda"
 DEFAULT_COMPUTE_TYPE = "float16"
@@ -53,8 +55,11 @@ def parse_request(spec):
     if output.exists():
         _invalid("output path already exists")
 
-    device = params.get("device", DEFAULT_DEVICE)
-    if device not in DEVICES:
+    apple = os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+    device = params.get("device", "mps" if apple else DEFAULT_DEVICE)
+    if apple and device != "mps":
+        _invalid("Kotoba-Whisper on Apple Silicon requires MPS")
+    if not apple and device not in DEVICES:
         _invalid("params.device must be auto, cuda or cpu")
 
     compute_type = params.get("compute_type", DEFAULT_COMPUTE_TYPE)
@@ -66,10 +71,12 @@ def parse_request(spec):
         _invalid("params.language must be a non-empty string")
     language = language.strip()
 
-    model_id = params.get("model_id", DEFAULT_MODEL_ID)
+    model_id = params.get("model_id", APPLE_MODEL_ID if apple else DEFAULT_MODEL_ID)
     if not isinstance(model_id, str) or not model_id.strip():
         _invalid("params.model_id must be a non-empty string")
     model_id = model_id.strip()
+    if apple and (model_id != APPLE_MODEL_ID or compute_type != "float16" or language != "ja"):
+        _invalid("The Apple Silicon adapter supports Japanese Kotoba-Whisper v2.0 in FP16")
 
     dry_run = params.get("dry_run_stt", False)
     if type(dry_run) is not bool:
@@ -89,6 +96,7 @@ def parse_request(spec):
         "dry_run": dry_run,
         "dry_run_delay_ms": dry_run_delay_ms,
         "clip_range": spec.get("clip_range"),
+        "private_mode": spec.get("private_mode", False),
     }
 
 
@@ -154,6 +162,10 @@ def build_synthetic_cues(duration_ms, language):
 
 
 def extract_mono_audio(av, numpy, source, clip_range):
+    if clip_range and os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps":
+        from apple_mps import extract_audio_clip
+        return extract_audio_clip(av, numpy, source, clip_range, TARGET_SAMPLE_RATE, EngineFailure)
+
     start_s = clip_range["start_ms"] / 1000.0 if clip_range else 0.0
     end_s = clip_range["end_ms"] / 1000.0 if clip_range else math.inf
     try:
@@ -288,6 +300,15 @@ def run(session, request):
     try:
         if request["dry_run"]:
             finished = run_dry(session, request, av)
+        elif request["device"] == "mps":
+            sys.path.insert(0, str(Path(__file__).resolve().parent / "macos-arm64"))
+            from recognize import transcribe
+
+            audio = extract_mono_audio(av, numpy, request["source"], request["clip_range"])
+            cues = transcribe(session, request, audio, EngineFailure)
+            if cues is not None and not session.cancelled.is_set():
+                write_track_json(request["output"], request["language"], cues)
+                finished = True
         else:
             finished = run_faster_whisper(session, request, av, numpy)
     finally:

@@ -14,10 +14,10 @@ import os  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
 import urllib.request  # noqa: E402
-from fractions import Fraction  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
-DEVICES = ("auto", "cuda", "cpu")
+APPLE = os.environ.get("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+DEVICES = ("auto", "mps") if APPLE else ("auto", "cuda", "cpu")
 MIN_TILE_SIZE = 64
 MAX_TILE_SIZE = 2048
 DEFAULT_TILE_SIZE = 512
@@ -66,7 +66,9 @@ def parse_request(spec):
 
     device = params.get("device", "auto")
     if type(device) is not str or device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto or mps" if APPLE else "params.device must be auto, cuda or cpu")
+    if APPLE and output.suffix.lower() != ".mkv":
+        _invalid("Apple MPS requires a lossless MKV checkpoint")
 
     model_path = params.get("model_path")
     if model_path is not None:
@@ -100,14 +102,19 @@ def parse_request(spec):
 def is_out_of_memory(error):
     torch = sys.modules.get("torch")
     oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-    return isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+    return (isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+            or (APPLE and "mps backend out of memory" in str(error).lower()))
 
 
-def load_modules():
+def load_modules(dry_run=False):
     try:
         import av
-        import cv2
         import numpy
+        # Native Mac wheels for PyAV and OpenCV load separate libavdevice
+        # libraries. Defer OpenCV until a resize is needed on Mac.
+        cv2 = None
+        if dry_run or not APPLE:
+            import cv2
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", f"required Python package is missing: {error.name}") from error
     return av, cv2, numpy
@@ -226,20 +233,25 @@ def resolve_weights(request):
     return weights
 
 
-def build_spandrel_upscaler(request, numpy):
-    weights = resolve_weights(request)
+def build_spandrel_upscaler(request, numpy, weights=None):
+    if weights is None:
+        weights = resolve_weights(request)
 
     try:
         import torch
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", "torch is not installed in the Engine environment") from error
 
-    cuda_available = torch.cuda.is_available()
-    if request["device"] == "cuda" and not cuda_available:
-        raise EngineFailure("UNSUPPORTED", "CUDA was requested but is not available")
-    torch_device = torch.device(
-        "cuda" if request["device"] == "cuda" or (request["device"] == "auto" and cuda_available) else "cpu"
-    )
+    if APPLE:
+        from apple_mps import require_mps
+        torch_device = require_mps(torch, request["device"], EngineFailure)
+    else:
+        cuda_available = torch.cuda.is_available()
+        if request["device"] == "cuda" and not cuda_available:
+            raise EngineFailure("UNSUPPORTED", "CUDA was requested but is not available")
+        torch_device = torch.device(
+            "cuda" if request["device"] == "cuda" or (request["device"] == "auto" and cuda_available) else "cpu"
+        )
 
     try:
         import spandrel
@@ -251,6 +263,8 @@ def build_spandrel_upscaler(request, numpy):
     except (MemoryError, torch.cuda.OutOfMemoryError):
         raise
     except Exception as error:
+        if is_out_of_memory(error):
+            raise
         raise EngineFailure("MODEL_MISSING", f"TSPAN weights could not be loaded: {type(error).__name__}") from error
 
     model_scale = getattr(descriptor, "scale", None)
@@ -324,12 +338,12 @@ def estimate_total(container, stream, rate, clip_range):
 
 
 def encode_frames(session, request, modules, upscaler_factory):
+    from seedvr2_runner import VideoWriter
+
     av, cv2, _ = modules
     output = request["output"]
     codec = CODECS[output.suffix.lower()]
     clip = request["clip_range"]
-    start_seconds = clip["start_ms"] / 1000.0 if clip else 0.0
-    end_seconds = clip["end_ms"] / 1000.0 if clip else math.inf
 
     try:
         source = av.open(str(request["source"]))
@@ -349,9 +363,11 @@ def encode_frames(session, request, modules, upscaler_factory):
 
         in_width, in_height = stream.codec_context.width, stream.codec_context.height
         scale, output_size = resolve_target(request["target"], in_width, in_height)
+        if cv2 is None and output_size != (in_width * scale, in_height * scale):
+            import cv2
         upscale = upscaler_factory(scale)
-        if clip:
-            source.seek(clip["start_ms"] * 1000, backward=True)
+        if session.cancelled.is_set():
+            return False
 
         output.parent.mkdir(parents=True, exist_ok=True)
         with av.open(str(output), "w") as sink:
@@ -364,16 +380,10 @@ def encode_frames(session, request, modules, upscaler_factory):
             else:
                 context.pix_fmt = "yuv420p"
                 context.options = {"crf": "18", "preset": "medium"}
-            time_base = Fraction(rate.denominator, rate.numerator)
-            context.time_base = time_base
+            writer = VideoWriter(sink, video, rate, preserve_pts=APPLE and codec == "ffv1")
 
             done, last_report = 0, 0.0
-            for decoded in source.decode(stream):
-                moment = decoded.time if decoded.time is not None else start_seconds
-                if moment < start_seconds:
-                    continue
-                if moment >= end_seconds:
-                    break
+            for decoded, timing in writer.decode(source, stream, clip):
                 if session.cancelled.is_set():
                     return False
                 pixels = decoded.to_ndarray(format="rgb24")[:in_height, :in_width]
@@ -382,9 +392,7 @@ def encode_frames(session, request, modules, upscaler_factory):
                     return False
                 upscaled = finish_frame(upscaled, output_size, cv2)
                 frame = av.VideoFrame.from_ndarray(upscaled, format="rgb24").reformat(format=context.pix_fmt)
-                frame.pts, frame.time_base = done, time_base
-                for packet in video.encode(frame):
-                    sink.mux(packet)
+                writer.write(frame, timing)
                 done += 1
                 now = time.monotonic()
                 if done == 1 or now - last_report >= PROGRESS_INTERVAL_SECONDS:
@@ -394,19 +402,28 @@ def encode_frames(session, request, modules, upscaler_factory):
                 return False
             if done == 0:
                 _invalid("no frames fall inside the requested range")
-            for packet in video.encode(None):
-                sink.mux(packet)
+            writer.finish()
         session.progress(done, done, PROGRESS_MESSAGE)
     return True
 
 
 def run(session, request):
-    modules = load_modules()
+    modules = load_modules(request["dry_run"])
     _, cv2, numpy = modules
     if request["dry_run"]:
         factory = lambda scale: build_dry_run_upscaler(scale, cv2)
     else:
-        factory = lambda scale: build_spandrel_upscaler({**request, "scale": scale}, numpy)
+        def factory(scale):
+            selected = {**request, "scale": scale}
+            if APPLE and selected["model_path"] is None:
+                from apple_mps import verified_weight
+                meta = DEFAULT_MODEL_SOURCES[scale]
+                selected["model_path"] = verified_weight(
+                    session, "upscale-tspan", meta["filename"], meta["url"], selected, EngineFailure
+                )
+                if session.cancelled.is_set():
+                    return None
+            return build_spandrel_upscaler(selected, numpy)
     finished = False
     try:
         finished = encode_frames(session, request, modules, factory)

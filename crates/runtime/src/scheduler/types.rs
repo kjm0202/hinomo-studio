@@ -10,7 +10,7 @@ use hinomo_core::{
     },
     job::JobState,
 };
-use hinomo_media::{MediaTools, NvencCodec};
+use hinomo_media::{MediaTools, VideoCodec};
 use serde_json::{Map, Value};
 use std::{io, num::NonZeroUsize, path::PathBuf};
 use thiserror::Error;
@@ -19,6 +19,11 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Error)]
 pub enum SchedulerError {
+    #[error("Insufficient workspace for FFV1. Estimated {required_mib} MiB, available {available_mib} MiB")]
+    InsufficientSpace {
+        required_mib: u64,
+        available_mib: u64,
+    },
     #[error("invalid Job configuration")]
     InvalidJob,
     #[error("general and Private Mode workspaces must be disjoint")]
@@ -27,6 +32,18 @@ pub enum SchedulerError {
     Cancelled,
     #[error("Engine Stage failed")]
     StageFailed,
+    #[error(
+        "Apple unified memory pressure stayed high. Close memory-intensive apps and try again."
+    )]
+    AppleMemoryPressure,
+    #[error("Apple MPS ran out of memory. Reduce the workload or close memory-intensive apps and try again.")]
+    AppleOutOfMemory,
+    #[error("Model files are missing or invalid. Check Engine Settings and prepare the model in normal mode.")]
+    AppleModelMissing,
+    #[error("The remaining stage requires an installed engine. Check Engine Settings and resume the job.")]
+    AppleResumeEngineUnavailable,
+    #[error("kukkiri requires FFmpeg with H.264 VideoToolbox hardware encoding")]
+    AppleKiyoNeedsH264,
     #[error("GPU ownership could not be safely released")]
     GpuUnavailable,
     #[error("Job state transition rejected")]
@@ -108,7 +125,7 @@ pub struct JobRequest {
 
 #[derive(Debug, Clone)]
 pub struct FinalEncodeConfig {
-    pub codec: NvencCodec,
+    pub codec: VideoCodec,
     pub media_tools: MediaTools,
 }
 

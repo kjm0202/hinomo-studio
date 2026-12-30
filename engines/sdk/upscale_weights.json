@@ -1,4 +1,7 @@
 {
+  "watermark-lama": {
+    "big-lama.pt": "7ba7aa7ac37a4d41fdbbeba3a2af7ead18058552997e3a3cd1a3b2210c9e6b4c"
+  },
   "watermark-propainterx": {
     "ProPainter.pth": "12c070c4b48f374c91d8a2a17851140b85c159621080989f9e191bbc18bd6591",
     "raft-things.pth": "fcfa4125d6418f4de95d84aec20a3c5f4e205101715a79f193243c186ac9a7e1",
@@ -35,5 +38,22 @@
   "seed-7b-fp16": {
     "seedvr2_ema_7b_fp16.safetensors": "7b8241aa957606ab6cfb66edabc96d43234f9819c5392b44d2492d9f0b0bbe4a",
     "ema_vae_fp16.safetensors": "20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1"
+  },
+  "stt-kotoba-whisper": {
+    "added_tokens.json": "3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0",
+    "config.json": "65d5e7e4c8bb84a04edeff0a04fa422de14d9d38c3152f6869d4275dec9cc60c",
+    "generation_config.json": "748d850251411dc53679b1a01ecacd44d25b37a8498cc2ccc0457f4b0c06d82f",
+    "merges.txt": "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6",
+    "model.safetensors": "0a96a84e307bbb90128a9fd5a45b4f803be212aadef633e24c088fa1ba30f727",
+    "normalizer.json": "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd",
+    "preprocessor_config.json": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
+    "special_tokens_map.json": "baea4ea09372eb4fca86b4e4346139fd73cb807d5087e9de0948e971739c3e74",
+    "tokenizer.json": "f70c9740a90657b489cf05b0fa0605c1d497db542f11a70a8cc80a025c94c7d8",
+    "tokenizer_config.json": "c86c7398ba7f81f784569ea0ae165e252c4a006acc56906f04e5ee3300cf043e",
+    "vocab.json": "6788c80b082e9b0d1393147d3a3e62ba19285ac0c82ace8e5ef00f37ead58971"
+  },
+  "mosaic-lada-basicvsrpp": {
+    "lada_mosaic_detection_model_v4_fast.pt": "9a6b660d1d3e3797d39515e08b0e72fcc59815f38279faa7a4ab374ab2c1e3b4",
+    "lada_mosaic_restoration_model_generic_v1.2.pth": "d404152576ce64fb5b2f315c03062709dac4f5f8548934866cd01c823c8104ee"
   }
 }

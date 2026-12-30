@@ -1,7 +1,162 @@
-use super::SchedulerError;
-use std::{io, path::Path};
+use super::{SchedulerError, VideoStage};
+use hinomo_core::domain::{Job, Stage};
+use hinomo_media::MediaTools;
+use std::{io, path::Path, process::Stdio, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 const MIB: u64 = 1024 * 1024;
+
+// Round up fractional areas so a custom target cannot underestimate disk usage.
+fn upscale_area(
+    params: &serde_json::Map<String, serde_json::Value>,
+    width: u32,
+    height: u32,
+) -> u64 {
+    if let Ok(Some(size)) = crate::pipeline::UpscaleSize::from_params(params) {
+        let pixels = u64::from(size.width) * u64::from(size.height);
+        return pixels.div_ceil((u64::from(width) * u64::from(height)).max(1));
+    }
+    let scale = params.get("scale").and_then(|n| n.as_f64()).unwrap_or(2.0);
+    (scale * scale).ceil() as u64
+}
+
+// Count FFV1 checkpoints in units of the source image area. Upscaling before a
+// second stage also increases that stage's checkpoint, even if the upscale
+// checkpoint is already on disk.
+fn checkpoint_units(
+    stages: impl IntoIterator<Item = (Stage, u64)>,
+    clipped: bool,
+    first_pending: usize,
+) -> u64 {
+    let mut area = 1u64;
+    let mut units = 0u64;
+    for (index, (stage, area_factor)) in stages.into_iter().enumerate() {
+        if stage == Stage::Upscaling {
+            area = area.saturating_mul(area_factor.max(1));
+        }
+        if index < first_pending {
+            continue;
+        }
+        if index == 0 && clipped && stage == Stage::MosaicRestoration {
+            units += 1; // kiyo-v4 prepares a lossless clip first.
+        }
+        units = units.saturating_add(area);
+    }
+    units
+}
+
+fn estimate_workspace(sample_bytes: u64, frames: u64, units: u64) -> u64 {
+    // Leave 25% for the temporary MP4 and changes in scene complexity.
+    sample_bytes
+        .saturating_mul(frames)
+        .div_ceil(12)
+        .saturating_mul(units)
+        .saturating_mul(5)
+        .div_ceil(4)
+        .saturating_add(256 * MIB)
+}
+
+pub(super) async fn preflight_apple(
+    tools: &MediaTools,
+    work: &Path,
+    job: &Job,
+    stages: &[VideoStage],
+    first_pending: usize,
+    cancel: &CancellationToken,
+) -> Result<(), SchedulerError> {
+    let Some(available) = fs2::available_space(work).ok() else {
+        return Ok(());
+    };
+    let source = job.source_media.path();
+    let probe = tools.probe_command(source);
+    let mut query = crate::background_command(probe.program);
+    query
+        .args(probe.args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let info = tokio::select! {
+        _ = cancel.cancelled() => return Err(SchedulerError::Cancelled),
+        result = tokio::time::timeout(Duration::from_secs(10), query.output()) => match result {
+            Ok(Ok(output)) if output.status.success() => hinomo_media::parse_ffprobe(&output.stdout).ok(),
+            _ => None,
+        }
+    };
+    let Some(info) = info else { return Ok(()) };
+    let seconds = job
+        .clip_range
+        .map_or(info.duration_seconds, |r| r.duration_ms() as f64 / 1000.0);
+    let units = checkpoint_units(
+        stages.iter().map(|stage| {
+            (
+                stage.stage,
+                upscale_area(&stage.params, info.width, info.height),
+            )
+        }),
+        job.clip_range.is_some(),
+        first_pending,
+    );
+    if seconds * (units as f64) < 30.0 {
+        return Ok(());
+    }
+    let frames = (seconds * info.frame_rate.numerator as f64 / info.frame_rate.denominator as f64)
+        .ceil() as u64;
+    // No pathname or retained media for this sample, even on interruption.
+    let sample = tempfile::tempfile_in(work)?;
+    let mut command = crate::background_command(tools.ffmpeg_path());
+    command.args(["-v", "error", "-nostdin"]);
+    if let Some(range) = job.clip_range {
+        command.args(["-ss", &format!("{:.3}", range.start_ms() as f64 / 1000.0)]);
+    }
+    let mut child = command
+        .arg("-i")
+        .arg(source)
+        .args([
+            "-map",
+            "0:v:0",
+            "-an",
+            "-frames:v",
+            "12",
+            "-c:v",
+            "ffv1",
+            "-level",
+            "3",
+            "-slicecrc",
+            "1",
+            "-pix_fmt",
+            "bgr0",
+            "-f",
+            "matroska",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(sample.try_clone()?))
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            child.kill().await?;
+            return Err(SchedulerError::Cancelled);
+        }
+        result = tokio::time::timeout(Duration::from_secs(15), child.wait()) => match result {
+            Ok(status) => if !status?.success() { return Ok(()); },
+            Err(_) => { child.kill().await?; return Ok(()); }
+        }
+    }
+    let needed = estimate_workspace(sample.metadata()?.len(), frames, units);
+    check_apple_space(needed, available)
+}
+
+fn check_apple_space(needed: u64, available: u64) -> Result<(), SchedulerError> {
+    if needed > available {
+        return Err(SchedulerError::InsufficientSpace {
+            required_mib: needed.div_ceil(MIB),
+            available_mib: available / MIB,
+        });
+    }
+    Ok(())
+}
 
 struct Volume {
     id: String,
@@ -118,6 +273,65 @@ fn probe_volume(path: &Path, known: Option<&Volume>) -> io::Result<Volume> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_space_estimate_uses_requested_pixel_area() {
+        use serde_json::json;
+        let area = |params: serde_json::Value| upscale_area(params.as_object().unwrap(), 640, 360);
+        assert_eq!(area(json!({"scale":1.5})), 3);
+        assert_eq!(area(json!({"scale":2})), 4);
+        assert_eq!(
+            area(json!({"scale":2, "output_size":{"width":1920,"height":1080}})),
+            9
+        );
+    }
+
+    #[test]
+    fn apple_space_estimate_accounts_for_stage_order_scale_and_trimmed_input() {
+        use Stage::{MosaicRestoration as Kiyo, Upscaling as Upscale, WatermarkRemoval as Inpaint};
+        assert_eq!(checkpoint_units([(Kiyo, 1)], false, 0), 1);
+        assert_eq!(checkpoint_units([(Kiyo, 1)], true, 0), 2);
+        assert_eq!(
+            checkpoint_units([(Inpaint, 1), (Kiyo, 1), (Upscale, 4)], true, 0),
+            6
+        );
+        assert_eq!(
+            checkpoint_units([(Upscale, 16), (Inpaint, 1)], false, 0),
+            32
+        );
+        assert_eq!(checkpoint_units([(Kiyo, 1), (Upscale, 16)], true, 0), 18);
+        assert_eq!(estimate_workspace(12 * MIB, 600, 1), (750 + 256) * MIB);
+        assert_eq!(estimate_workspace(12 * MIB, 600, 2), (1500 + 256) * MIB);
+        assert!(estimate_workspace(u64::MAX, u64::MAX, 2) > 10_000 * MIB);
+        assert!(check_apple_space(500 * MIB, 500 * MIB).is_ok());
+        assert!(matches!(
+            check_apple_space(500 * MIB + 1, 500 * MIB),
+            Err(SchedulerError::InsufficientSpace {
+                required_mib: 501,
+                available_mib: 500
+            })
+        ));
+    }
+
+    #[test]
+    fn apple_space_resume_counts_only_the_unverified_suffix_at_its_actual_scale() {
+        use Stage::{MosaicRestoration as Kiyo, Upscaling as Upscale, WatermarkRemoval as Inpaint};
+        let stages = [(Kiyo, 1), (Upscale, 4), (Inpaint, 1)];
+        // Only consecutive, validated stages are reusable. A failed first
+        // checkpoint requires the original clip and every downstream file.
+        assert_eq!(checkpoint_units(stages, true, 0), 10);
+        assert_eq!(checkpoint_units(stages, true, 1), 8);
+        assert_eq!(checkpoint_units(stages, true, 2), 4);
+        assert_eq!(checkpoint_units(stages, true, 3), 0);
+
+        let available = 2048 * MIB;
+        let required = |first_pending| {
+            let units = checkpoint_units([(Upscale, 4)], false, first_pending);
+            estimate_workspace(12 * MIB, 900, units)
+        };
+        assert!(check_apple_space(required(0), available).is_err());
+        assert!(check_apple_space(required(1), available).is_ok());
+    }
 
     fn space(id: &str, mib: u64) -> io::Result<Volume> {
         Ok(Volume {

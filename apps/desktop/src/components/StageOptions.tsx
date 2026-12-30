@@ -29,7 +29,9 @@ export const flashDefaults = {
 
 type SettingsProps<T> = { value: T; onChange: (settings: T) => void };
 
-export function PainterOptions({ value, onChange }: SettingsProps<typeof painterDefaults>) {
+export function PainterOptions({
+  value, onChange, allowFp16,
+}: SettingsProps<typeof painterDefaults> & { allowFp16: boolean }) {
   const t = useTranslation();
   const fields: [Exclude<keyof typeof value, "fp16">, MessageKey][] = [
     ["neighbor_length", "neighbor"],
@@ -53,11 +55,13 @@ export function PainterOptions({ value, onChange }: SettingsProps<typeof painter
           onChange={(n) => onChange({ ...value, [key]: n })}
         />
       ))}
-      <Switch
-        label={t("fp16")} labelTooltip={t("precisionHint")}
-        value={value.fp16}
-        onChange={(fp16) => onChange({ ...value, fp16 })}
-      />
+      {allowFp16 && (
+        <Switch
+          label={t("fp16")} labelTooltip={t("precisionHint")}
+          value={value.fp16}
+          onChange={(fp16) => onChange({ ...value, fp16 })}
+        />
+      )}
     </>
   );
 }

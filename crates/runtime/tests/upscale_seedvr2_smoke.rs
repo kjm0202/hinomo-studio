@@ -420,6 +420,10 @@ async fn cancel_stops_batch_loop_and_removes_partial_output() {
 
 #[tokio::test]
 async fn missing_or_corrupt_weights_are_rejected_before_imports() {
+    // This adapter rejects symlinked model roots. Resolve macOS's /var alias.
+    #[cfg(target_os = "macos")]
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    #[cfg(not(target_os = "macos"))]
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source.mkv");
     fs::write(&source, b"placeholder").unwrap();

@@ -4,6 +4,27 @@ use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;
 
 pub const BUILTIN_CATALOG: &str = include_str!("../../../catalog/engines.toml");
+// kukkiri v0.19.9 cli.py MAC_LTX_MIN_GB uses physical bytes divided by 2**30.
+pub const APPLE_LTX_MIN_GIB: u64 = 36;
+// Experimental app limit, not a measured peak. The FP16 weights alone take
+// 15.8 GiB before conversion and inference buffers.
+pub const APPLE_SEEDVR2_7B_MIN_GIB: u64 = 32;
+
+#[derive(Debug, Error)]
+#[error("{engine} requires at least {minimum_gib} GiB of unified memory on Apple Silicon")]
+pub struct UnifiedMemoryError {
+    engine: &'static str,
+    minimum_gib: u64,
+}
+
+/// Selected by the runtime, never by a saved job or an untrusted engine manifest.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeBackend {
+    #[default]
+    Cuda,
+    AppleMps,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +51,32 @@ pub struct CatalogEntry {
 }
 
 impl CatalogEntry {
+    /// The Mac catalog and installer use the same list of verified adapters.
+    pub(crate) fn apple_module(&self) -> Option<&'static str> {
+        match self.id.as_str() {
+            "mosaic-kukkiri-kiyo-v4" => Some("kukkiri"),
+            crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID => {
+                Some("kukkiri.ltx, ltx_core.model.transformer, ltx_pipelines, safetensors")
+            }
+            "mosaic-lada-basicvsrpp" => Some("lada, torchvision, cv2, av"),
+            "watermark-lama" => Some("simple_lama_inpainting"),
+            crate::pipeline::WATERMARK_DIFFUERASER_ENGINE_ID => Some(
+                "diffusers, transformers, peft, einops, safetensors, scipy, cv2, av, torchvision",
+            ),
+            "watermark-propainterx" => {
+                Some("torchvision, scipy.ndimage, einops, imageio, requests, tqdm")
+            }
+            "upscale-tspan" => Some("spandrel"),
+            "upscale-flashvsr-plus" => Some("flashvsr_plus, einops, safetensors, cv2, av"),
+            "upscale-seedvr2-3b" | "upscale-seedvr2-7b" => {
+                Some("diffusers, einops, rotary_embedding_torch, omegaconf, psutil, av")
+            }
+            "stt-kotoba-whisper" => Some("transformers, safetensors, av"),
+            "stt-whisperx" => Some("whisperx, ctranslate2, silero_vad, nltk, transformers, av"),
+            _ => None,
+        }
+    }
+
     pub fn engine(&self) -> Engine {
         Engine {
             id: self.id.clone(),
@@ -38,14 +85,20 @@ impl CatalogEntry {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineCatalog {
+    #[serde(skip)]
+    backend: ComputeBackend,
+    #[serde(skip)]
+    unified_memory_bytes: Option<u64>,
     engines: Vec<CatalogEntry>,
 }
 
 #[derive(Debug, Error)]
 pub enum CatalogError {
+    #[error(transparent)]
+    InsufficientUnifiedMemory(#[from] UnifiedMemoryError),
     #[error("invalid Engine catalog: {0}")]
     Toml(#[from] toml::de::Error),
     #[error("Engine catalog is empty")]
@@ -124,6 +177,152 @@ impl EngineCatalog {
         Self::parse(BUILTIN_CATALOG)
     }
 
+    pub fn for_backend(backend: ComputeBackend) -> Result<Self, CatalogError> {
+        let mut catalog = Self::builtin()?;
+        catalog.backend = backend;
+        if backend == ComputeBackend::AppleMps {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                catalog.unified_memory_bytes = crate::supervisor::apple::unified_memory_bytes();
+            }
+            catalog
+                .engines
+                .retain(|entry| entry.apple_module().is_some());
+            for entry in &mut catalog.engines {
+                entry.pytorch_index.clear();
+                entry.min_vram_mb = 0;
+                if entry.id == crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID {
+                    let params = &mut entry.default_params;
+                    params.remove("min_free_vram_mb");
+                    params.insert("staged_mode".into(), "single".into());
+                    params.insert("staged_passes".into(), 1.into());
+                    params.insert("skip_check".into(), false.into());
+                    params.insert(
+                        "recommended_ram_gb".into(),
+                        (APPLE_LTX_MIN_GIB as i64).into(),
+                    );
+                    params.insert("weights_download_gb".into(), 16.5.into());
+                }
+                if entry.id == crate::pipeline::WATERMARK_DIFFUERASER_ENGINE_ID {
+                    entry.license = "DiffuEraser (Apache-2.0) · ProPainter (S-Lab License 1.0, non-commercial) · SD 1.5 (CreativeML OpenRAIL-M) · PCM 2-Step".into();
+                    entry.non_commercial = true;
+                    let params = &mut entry.default_params;
+                    params.insert("device".into(), "mps".into());
+                    params.insert("crop_padding".into(), 0.into());
+                    params.insert("chunk_frames".into(), 22.into());
+                    params.insert("max_img_size".into(), 512.into());
+                    params.insert("num_inference_steps".into(), 2.into());
+                }
+                if entry.id == crate::pipeline::WATERMARK_PROPAINTERX_ENGINE_ID {
+                    // FP16 flow completion can produce NaNs on MPS.
+                    entry.default_params.insert("fp16".into(), false.into());
+                }
+                if entry.id == crate::pipeline::UPSCALE_FLASHVSR_PLUS_ENGINE_ID {
+                    entry.display_name = "FlashVSR+ Turbo".into();
+                    entry.license =
+                        "FlashVSR+ (OpenImagingLab) · Turbo weights (Ruchang Yao) · Apache-2.0"
+                            .into();
+                    let params = &mut entry.default_params;
+                    params.insert("device".into(), "mps".into());
+                    params.insert("mode".into(), "tiny".into());
+                    params.insert("scale".into(), 2.into());
+                    params.insert("attention".into(), "sdpa".into());
+                    params.insert("tile_size".into(), 128.into());
+                    params.insert("tile_overlap".into(), 8.into());
+                }
+                if matches!(
+                    entry.id.as_str(),
+                    crate::pipeline::UPSCALE_SEEDVR2_3B_ENGINE_ID
+                        | crate::pipeline::UPSCALE_SEEDVR2_7B_ENGINE_ID
+                ) {
+                    entry.display_name =
+                        if entry.id == crate::pipeline::UPSCALE_SEEDVR2_7B_ENGINE_ID {
+                            "SeedVR2 7B FP16"
+                        } else {
+                            "SeedVR2 3B FP16"
+                        }
+                        .into();
+                    let params = &mut entry.default_params;
+                    params.remove("hardware_tier_gb");
+                    params.insert("device".into(), "mps".into());
+                    params.insert("precision".into(), "fp16".into());
+                    params.insert("attention".into(), "sdpa".into());
+                    params.insert("color_correction".into(), "none".into());
+                    params.insert("scale".into(), 2.into());
+                    params.insert("batch_size".into(), 1.into());
+                    params.insert("blocks_to_swap".into(), 0.into());
+                    params.insert("vae_encode_tile_size".into(), 128.into());
+                    params.insert("vae_decode_tile_size".into(), 128.into());
+                    params.insert("vae_overlap".into(), 32.into());
+                }
+                if entry.id == crate::pipeline::MOSAIC_LADA_ENGINE_ID {
+                    entry.entrypoint = Some("engines/mosaic-lada-basicvsrpp/entrypoint.py".into());
+                    entry
+                        .default_params
+                        .insert("model".into(), "basicvsrpp-v1.2".into());
+                }
+                if entry.id == crate::pipeline::STT_KOTOBA_WHISPER_ENGINE_ID {
+                    entry.display_name = "Kotoba-Whisper v2.0".into();
+                    entry.license = "Apache-2.0 (Kotoba-Whisper v2.0, Transformers)".into();
+                    entry.default_params.insert("device".into(), "mps".into());
+                    entry.default_params.insert(
+                        "model_id".into(),
+                        crate::pipeline::KOTOBA_MPS_MODEL_ID.into(),
+                    );
+                }
+                if entry.id == crate::pipeline::STT_WHISPERX_ENGINE_ID {
+                    entry.display_name = "WhisperX large-v3".into();
+                    entry.license = "WhisperX BSD-2-Clause / SYSTRAN large-v3 & Silero VAD MIT / Japanese Wav2Vec2 Apache-2.0".into();
+                    entry.default_params.insert("device".into(), "mps".into());
+                    entry
+                        .default_params
+                        .insert("compute_type".into(), "float16".into());
+                }
+            }
+        }
+        Ok(catalog)
+    }
+
+    pub fn backend(&self) -> ComputeBackend {
+        self.backend
+    }
+
+    /// Keep the engine visible for discovery and cleanup even when the Mac
+    /// cannot run it. Unknown physical memory must not trigger a large install.
+    pub fn meets_memory_requirement(&self, id: &str) -> bool {
+        self.check_memory_requirement(id).is_ok()
+    }
+
+    pub fn check_memory_requirement(&self, id: &str) -> Result<(), UnifiedMemoryError> {
+        if self.backend != ComputeBackend::AppleMps {
+            return Ok(());
+        }
+        let (engine, minimum_gib) = match id {
+            crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID => ("kiyo-ltx", APPLE_LTX_MIN_GIB),
+            crate::pipeline::UPSCALE_SEEDVR2_7B_ENGINE_ID => {
+                ("SeedVR2 7B", APPLE_SEEDVR2_7B_MIN_GIB)
+            }
+            _ => return Ok(()),
+        };
+        if self
+            .unified_memory_bytes
+            .is_some_and(|bytes| bytes >= minimum_gib << 30)
+        {
+            Ok(())
+        } else {
+            Err(UnifiedMemoryError {
+                engine,
+                minimum_gib,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_unified_memory(mut self, bytes: Option<u64>) -> Self {
+        self.unified_memory_bytes = bytes;
+        self
+    }
+
     pub fn entries(&self) -> &[CatalogEntry] {
         &self.engines
     }
@@ -152,7 +351,13 @@ impl EngineCatalog {
             if entry.resource_kind != ResourceKind::Gpu {
                 return Err(invalid("GPU execution requires a GPU Engine"));
             }
+            if self.backend == ComputeBackend::AppleMps {
+                self.check_memory_requirement(id)?;
+                return Ok(0);
+            }
             entry.min_vram_mb.max(requested_mb)
+        } else if self.backend == ComputeBackend::AppleMps {
+            return Err(invalid("Engine is not available on Apple Silicon"));
         } else {
             requested_mb
         };
@@ -166,6 +371,169 @@ impl EngineCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_catalog_allows_only_supported_stages_and_ignores_cuda_limits() {
+        let catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        assert_eq!(catalog.entries().len(), 12);
+        let diffusion = catalog.get("watermark-diffueraser").unwrap();
+        assert!(diffusion.non_commercial && diffusion.license.contains("OpenRAIL-M"));
+        assert_eq!(
+            diffusion.default_params["chunk_frames"].as_integer(),
+            Some(22)
+        );
+        assert_eq!(
+            diffusion.default_params["max_img_size"].as_integer(),
+            Some(512)
+        );
+        let flash = catalog.get("upscale-flashvsr-plus").unwrap();
+        assert_eq!(flash.default_params["mode"].as_str(), Some("tiny"));
+        assert_eq!(flash.default_params["tile_size"].as_integer(), Some(128));
+        assert_eq!(flash.default_params["color_fix"].as_bool(), Some(true));
+        let seed = catalog.get("upscale-seedvr2-3b").unwrap();
+        assert_eq!(seed.default_params["precision"].as_str(), Some("fp16"));
+        assert_eq!(seed.default_params["batch_size"].as_integer(), Some(1));
+        let seven = catalog.get("upscale-seedvr2-7b").unwrap();
+        assert_eq!(seven.display_name, "SeedVR2 7B FP16");
+        assert_eq!(seven.default_params, seed.default_params);
+        assert!(catalog.get("upscale-rtx-byob").is_none());
+        let lada = catalog.get(crate::pipeline::MOSAIC_LADA_ENGINE_ID).unwrap();
+        assert!(lada.entrypoint.is_some());
+        assert!(EngineCatalog::builtin()
+            .unwrap()
+            .get(&lada.id)
+            .unwrap()
+            .entrypoint
+            .is_none());
+        let speech = catalog.get("stt-kotoba-whisper").unwrap();
+        assert_eq!(speech.default_params["device"].as_str(), Some("mps"));
+        assert_eq!(
+            speech.default_params["model_id"].as_str(),
+            Some(crate::pipeline::KOTOBA_MPS_MODEL_ID)
+        );
+        let whisperx = catalog.get("stt-whisperx").unwrap();
+        assert_eq!(whisperx.default_params["device"].as_str(), Some("mps"));
+        assert_eq!(whisperx.default_params["diarize"].as_bool(), Some(false));
+        let painter = catalog.get("watermark-propainterx").unwrap();
+        assert!(painter.non_commercial);
+        assert_eq!(painter.default_params["fp16"].as_bool(), Some(false));
+        assert!(catalog
+            .entries()
+            .iter()
+            .all(|e| e.min_vram_mb == 0 && e.pytorch_index.is_empty()));
+        let v4 = "mosaic-kukkiri-kiyo-v4";
+        assert!(catalog.get(v4).unwrap().pytorch_index.is_empty());
+        assert_eq!(
+            catalog
+                .gpu_requirement(v4, Some(Stage::MosaicRestoration), 6000)
+                .unwrap(),
+            0
+        );
+        assert!(catalog
+            .gpu_requirement(v4, Some(Stage::Upscaling), 6000)
+            .is_err());
+        assert_eq!(
+            catalog
+                .gpu_requirement("watermark-lama", Some(Stage::WatermarkRemoval), 1)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            catalog
+                .gpu_requirement("upscale-tspan", Some(Stage::Upscaling), 1)
+                .unwrap(),
+            0
+        );
+        assert!(catalog.gpu_requirement("unknown", None, 6000).is_err());
+    }
+
+    #[test]
+    fn apple_seedvr2_7b_checks_memory_independently_of_3b_and_ltx() {
+        use crate::pipeline::{
+            UPSCALE_SEEDVR2_3B_ENGINE_ID as SMALL, UPSCALE_SEEDVR2_7B_ENGINE_ID as LARGE,
+        };
+        let catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        for (bytes, enabled) in [
+            (None, false),
+            (Some(24 << 30), false),
+            (Some((32 << 30) - 1), false),
+            (Some(32 << 30), true),
+            (Some(36 << 30), true),
+            (Some(64 << 30), true),
+        ] {
+            let mac = catalog.clone().with_unified_memory(bytes);
+            assert!(mac.meets_memory_requirement(SMALL));
+            let result = mac.gpu_requirement(LARGE, Some(Stage::Upscaling), 16_384);
+            if enabled {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("SeedVR2 7B requires at least 32 GiB"));
+            }
+        }
+        let cuda = EngineCatalog::builtin().unwrap();
+        assert_eq!(cuda.gpu_requirement(LARGE, None, 0).unwrap(), 16_384);
+        assert_eq!(
+            cuda.get(LARGE).unwrap().default_params["precision"].as_str(),
+            Some("fp8")
+        );
+    }
+
+    #[test]
+    fn apple_ltx_requires_36_gib_of_physical_memory_even_for_saved_jobs() {
+        use crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID as LTX;
+        for bytes in [
+            None,
+            Some(24 << 30),
+            Some((36 << 30) - 1),
+            Some(36 << 30),
+            Some(64 << 30),
+        ] {
+            let apple = EngineCatalog::for_backend(ComputeBackend::AppleMps)
+                .unwrap()
+                .with_unified_memory(bytes);
+            let entry = apple.get(LTX).unwrap();
+            assert!(entry.entrypoint.is_some());
+            assert!(entry.license.contains("LTX-2.x Community License"));
+            assert_eq!(
+                entry.default_params["recommended_ram_gb"].as_integer(),
+                Some(36)
+            );
+            let supported = bytes >= Some(36 << 30);
+            assert_eq!(apple.meets_memory_requirement(LTX), supported);
+            assert_eq!(
+                apple.gpu_requirement(LTX, None, 7680).ok(),
+                supported.then_some(0)
+            );
+        }
+        let cuda = EngineCatalog::builtin().unwrap();
+        assert!(cuda.meets_memory_requirement(LTX));
+        assert_eq!(cuda.gpu_requirement(LTX, None, 0).unwrap(), 7680);
+    }
+
+    #[test]
+    fn apple_propainter_preserves_explicit_fp16_in_saved_plans() {
+        use crate::pipeline::{resolve_video_params, WATERMARK_PROPAINTERX_ENGINE_ID};
+
+        let catalog = EngineCatalog::for_backend(ComputeBackend::AppleMps).unwrap();
+        let mut saved = resolve_video_params(
+            &catalog,
+            WATERMARK_PROPAINTERX_ENGINE_ID,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        // The original plan is compared on resume. The adapter enforces FP32 at execution.
+        saved.insert("fp16".into(), true.into());
+        let restored =
+            resolve_video_params(&catalog, WATERMARK_PROPAINTERX_ENGINE_ID, None, &saved).unwrap();
+        assert_eq!(
+            serde_json::to_string(&restored).unwrap(),
+            serde_json::to_string(&saved).unwrap()
+        );
+    }
 
     #[test]
     fn builtin_catalog_contains_all_thirteen_v1_engines() {

@@ -1,0 +1,17 @@
+[project]
+name = "hinomo-mosaic-kukkiri-kiyo-v4-macos"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "kukkiri @ https://github.com/treehog2/kukkiri/archive/22c3928ffd0562c3400c0b6467c95f126c0d35a0.zip",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
+    "av>=14",
+    "numpy>=2",
+    "opencv-python-headless>=4.10",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+exclude-dependencies = ["opencv-python"]

@@ -65,8 +65,22 @@ fn png_data_url(bytes: &[u8]) -> String {
 
 impl AppRuntime {
     pub async fn detect_hardware_tier(&self) -> HardwareTierResponse {
+        if self.apple_mps() {
+            return HardwareTierResponse {
+                compute_backend: self.catalog.backend(),
+                detected: self.gpu_monitor.unified_memory_ready().is_ok(),
+                // The legacy tier is only consumed by CUDA presets.
+                tier: HardwareTier::Below8Gb,
+                tier_key: "apple_mps".to_owned(),
+                tier_label: "Apple Silicon · MPS".to_owned(),
+                total_vram_mb: 0,
+                available_vram_mb: 0,
+                recommended_params: BTreeMap::new(),
+            };
+        }
         match runtime_detect_hardware_tier(self.gpu_monitor.as_ref()).await {
             Ok(detected) => HardwareTierResponse {
+                compute_backend: self.catalog.backend(),
                 detected: true,
                 tier: detected.tier,
                 tier_key: hardware_tier_key(detected.tier).to_owned(),
@@ -78,6 +92,7 @@ impl AppRuntime {
             Err(_) => {
                 let fallback = HardwareTier::Below8Gb;
                 HardwareTierResponse {
+                    compute_backend: self.catalog.backend(),
                     detected: false,
                     tier: fallback,
                     tier_key: hardware_tier_key(fallback).to_owned(),
@@ -165,6 +180,8 @@ impl AppRuntime {
         input: PreviewSampleInput,
         mut on_progress: impl FnMut(PreviewProgressEvent) + Send,
     ) -> Result<PreviewSampleResponse, String> {
+        let needs_h264 = self.validate_video_stages(&input.stages)?;
+        self.validate_video_tools(None, needs_h264)?;
         let source_media = SourceMedia::new(input.source_path).map_err(|e| e.to_string())?;
         let range = ClipRange::new(input.start_ms, input.end_ms).map_err(|e| e.to_string())?;
         let sample = PreviewSample::new(range).map_err(|e| e.to_string())?;

@@ -4,7 +4,7 @@ use hinomo_core::domain::{recommended_params, HardwareTier, Stage, StageOrder};
 use hinomo_runtime::pipeline::{
     validate_mask_regions, MosaicKukkiriLtxParams, MosaicKukkiriParams, UpscaleSeedVr2Params,
     UpscaleTspanParams, VideoStageSpec, WatermarkDiffuEraserParams,
-    MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+    MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, MOSAIC_KUKKIRI_LTX_ENGINE_ID, MOSAIC_LADA_ENGINE_ID,
     UPSCALE_FLASHVSR_PLUS_ENGINE_ID, UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID,
     UPSCALE_TSPAN_ENGINE_ID, WATERMARK_DIFFUERASER_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
     WATERMARK_PROPAINTERX_ENGINE_ID,
@@ -12,6 +12,55 @@ use hinomo_runtime::pipeline::{
 use std::path::PathBuf;
 
 impl AppRuntime {
+    /// Validate before resolving any engine paths. Only kukkiri needs an internal H.264 pass.
+    pub(super) fn validate_video_stages(&self, stages: &[VideoStageInput]) -> Result<bool, String> {
+        if !self.apple_mps() {
+            return Ok(false);
+        }
+        if stages.is_empty() {
+            return Err("Select at least one video stage on Apple Silicon".into());
+        }
+        let mut order = Vec::with_capacity(stages.len());
+        for input in stages {
+            let (stage, engine) = match input {
+                VideoStageInput::WatermarkRemoval {
+                    engine_id,
+                    auto_detect,
+                    ..
+                } => {
+                    if auto_detect
+                        .as_ref()
+                        .is_some_and(|cfg| cfg["enabled"] == true)
+                    {
+                        return Err("Apple Silicon requires manual watermark masks".into());
+                    }
+                    (Stage::WatermarkRemoval, engine_id)
+                }
+                VideoStageInput::MosaicRestoration {
+                    engine_id, model, ..
+                } => {
+                    let expected = match engine_id.as_str() {
+                        MOSAIC_LADA_ENGINE_ID => "basicvsrpp-v1.2",
+                        MOSAIC_KUKKIRI_LTX_ENGINE_ID => "kiyo-ltx-v1.2",
+                        _ => "kiyo-v4",
+                    };
+                    if model.as_deref().is_some_and(|name| name != expected) {
+                        return Err("Unsupported mosaic model on Apple Silicon".into());
+                    }
+                    (Stage::MosaicRestoration, engine_id)
+                }
+                VideoStageInput::Upscaling { engine_id, .. } => (Stage::Upscaling, engine_id),
+            };
+            self.catalog
+                .gpu_requirement(engine, Some(stage), 0)
+                .map_err(|err| err.to_string())?;
+            order.push(stage);
+        }
+        StageOrder::new(order).map_err(|error| error.to_string())?;
+        Ok(stages.iter().any(|stage| matches!(stage,
+            VideoStageInput::MosaicRestoration { engine_id, .. } if matches!(engine_id.as_str(), MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID | MOSAIC_KUKKIRI_LTX_ENGINE_ID))))
+    }
+
     pub(super) fn build_stage_specs(
         &self,
         input: &SubmitJobInput,
@@ -159,7 +208,7 @@ impl AppRuntime {
                                 "subvideo_length": subvideo_length,
                                 "raft_iter": raft_iter,
                                 "mask_dilation": mask_dilation,
-                                "fp16": fp16,
+                                "fp16": if self.apple_mps() { Some(false) } else { fp16 },
                                 "crop_padding": crop_padding,
                                 "dry_run_inpaint": dry_run_inpaint,
                                 "model_path": model_path,
@@ -176,6 +225,12 @@ impl AppRuntime {
                         WATERMARK_LAMA_ENGINE_ID => {
                             let command = self.resolve_engine_command(&engine_id)?;
                             let mut params = mask_params;
+                            if self.apple_mps() {
+                                params.insert(
+                                    "allow_download".into(),
+                                    serde_json::json!(allow_download),
+                                );
+                            }
                             if let Some(padding) = crop_padding {
                                 params.insert("crop_padding".into(), serde_json::json!(padding));
                             }
@@ -195,6 +250,17 @@ impl AppRuntime {
                         }
                         WATERMARK_DIFFUERASER_ENGINE_ID => {
                             let command = self.resolve_engine_command(&engine_id)?;
+                            let (crop_padding, chunk_frames, max_img_size, num_inference_steps) =
+                                if self.apple_mps() {
+                                    (Some(0), Some(22), Some(512), Some(2))
+                                } else {
+                                    (
+                                        crop_padding,
+                                        chunk_frames,
+                                        max_img_size,
+                                        num_inference_steps,
+                                    )
+                                };
                             let defaults = hardware_tier
                                 .map(|tier| {
                                     recommended_params(WATERMARK_DIFFUERASER_ENGINE_ID, tier)
@@ -240,6 +306,12 @@ impl AppRuntime {
                             .validate_settings()
                             .map_err(|error| error.to_string())?;
                             let mut params = mask_params;
+                            if self.apple_mps() {
+                                params.insert(
+                                    "allow_download".into(),
+                                    serde_json::json!(allow_download),
+                                );
+                            }
                             if let Some(padding) = crop_padding {
                                 params.insert("crop_padding".into(), serde_json::json!(padding));
                             }
@@ -284,8 +356,30 @@ impl AppRuntime {
                     staged_passes,
                     min_free_vram_mb,
                     skip_check,
+                    allow_download,
                     dry_run_restore,
                 } => match engine_id.as_str() {
+                    MOSAIC_LADA_ENGINE_ID if self.apple_mps() => {
+                        if sensitivity.is_some()
+                            || staged_mode.is_some()
+                            || staged_passes.is_some()
+                            || min_free_vram_mb.is_some()
+                            || skip_check
+                            || dry_run_restore
+                        {
+                            return Err("kukkiri settings are unavailable with lada".into());
+                        }
+                        let command = self.resolve_engine_command(&engine_id)?;
+                        let mut spec = VideoStageSpec::custom(
+                            Stage::MosaicRestoration,
+                            engine_id,
+                            command,
+                            serde_json::Map::new(),
+                        );
+                        spec.artifact_name = Some(PathBuf::from("mosaic-lada-basicvsrpp.mkv"));
+                        order.push(Stage::MosaicRestoration);
+                        specs.push(spec);
+                    }
                     MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID => {
                         let command = self.resolve_engine_command(&engine_id)?;
                         let defaults = hardware_tier
@@ -319,6 +413,9 @@ impl AppRuntime {
                         }
                         if let Some(sensitivity) = sensitivity {
                             params.insert("sensitivity".into(), serde_json::json!(sensitivity));
+                        }
+                        if self.apple_mps() && !allow_download {
+                            params.insert("allow_download".into(), serde_json::json!(false));
                         }
                         params.insert("skip_check".into(), serde_json::json!(skip_check));
                         params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));
@@ -392,6 +489,9 @@ impl AppRuntime {
                         }
                         if let Some(min_vram) = min_free_vram_mb {
                             params.insert("min_free_vram_mb".into(), serde_json::json!(min_vram));
+                        }
+                        if self.apple_mps() && !allow_download {
+                            params.insert("allow_download".into(), serde_json::json!(false));
                         }
                         params.insert("skip_check".into(), serde_json::json!(skip_check));
                         params.insert("dry_run_restore".into(), serde_json::json!(dry_run_restore));

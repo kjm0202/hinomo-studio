@@ -1,0 +1,25 @@
+[project]
+name = "hinomo-mosaic-kukkiri-kiyo-ltx-v12-macos"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "kukkiri[ltx] @ https://github.com/treehog2/kukkiri/archive/22c3928ffd0562c3400c0b6467c95f126c0d35a0.zip",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
+    "torchaudio==2.11.0",
+    "cloudpickle",
+    "ltx-core @ https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip#subdirectory=packages/ltx-core",
+    "ltx-pipelines @ https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip#subdirectory=packages/ltx-pipelines",
+    "numpy>=2",
+    "opencv-python-headless>=4.10",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+exclude-dependencies = ["opencv-python"]
+
+# Kukkiri's LTX setup uses its own torch/transformers pins and installs
+# torchaudio and LTX-2 with --no-deps. Keep LTX-2's Apple attention kernel.
+# PyAV 18.1.0 was withdrawn for a decoder double free.
+override-dependencies = ["torch==2.14.0", "transformers==5.17.0", "av==18.1.1"]

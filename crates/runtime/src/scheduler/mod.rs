@@ -17,8 +17,11 @@ pub use types::{
 };
 
 use crate::{
-    catalog::EngineCatalog,
-    persistence::{MemoryStore, RecoveryReport, SqliteStore, StoreError, StoredStagePlan},
+    catalog::{ComputeBackend, EngineCatalog},
+    installer::EngineInstaller,
+    persistence::{
+        MemoryStore, RecoveryReport, SqliteStore, StoreError, StoredCheckpoint, StoredStagePlan,
+    },
     pipeline::{
         PipelineError, PreviewSampleRequest, PreviewSampleResult, PreviewStagesRequest,
         VideoStageSpec, CHECKPOINT_PARAM,
@@ -40,11 +43,11 @@ use hinomo_core::{
     job::{JobBranch, JobState, JobStateMachine},
     translation::{parse_stt_track_json, ResponseClassification, TranslationDecision},
 };
-use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
+use hinomo_media::{ArtifactExpectation, MediaTools, VideoCodec};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     num::NonZeroU32,
     path::{Component, Path, PathBuf},
@@ -135,7 +138,8 @@ impl Scheduler {
         private.cleanup_orphans()?;
         let recovery = sqlite.reconcile_workspaces(&work_root)?;
         sqlite.expire_checkpoints(&work_root)?;
-        let catalog = EngineCatalog::builtin().map_err(|_| SchedulerError::InvalidJob)?;
+        let catalog = EngineCatalog::for_backend(supervisor.backend())
+            .map_err(|_| SchedulerError::InvalidJob)?;
         Ok(Self {
             inner: Arc::new(SchedulerInner {
                 supervisor: supervisor.for_scheduler(),
@@ -189,7 +193,7 @@ impl Scheduler {
     pub fn submit_with_options(&self, request: JobRequest, options: SubmitOptions) -> JobHandle {
         let claim = self.inner.try_claim_job(&request.job.id);
         match claim {
-            Ok(guard) => self.submit_claimed(request, options, guard, None),
+            Ok(guard) => self.submit_claimed(request, options, guard, None, None),
             Err(error) => {
                 let cancel = CancellationToken::new();
                 let worker = tokio::spawn(async move { Err(error) });
@@ -246,6 +250,20 @@ impl Scheduler {
         let worker = tokio::spawn(async move {
             let _guard = guard;
             let result = async {
+                let video = if inner.catalog.backend() == ComputeBackend::AppleMps {
+                    video
+                        .verify_media(
+                            &encode.media_tools,
+                            &ArtifactValidation::Media(ArtifactExpectation {
+                                video_codec: Some("ffv1".into()),
+                                ..Default::default()
+                            }),
+                            std::time::Duration::from_secs(5),
+                        )
+                        .await?
+                } else {
+                    video
+                };
                 let lease = inner
                     .gpu
                     .acquire_encoder(&inner.supervisor, 0, &token)
@@ -299,14 +317,15 @@ impl Scheduler {
         options: SubmitOptions,
         session: RecoverySession,
     ) -> Result<JobHandle, SchedulerError> {
-        if !request.job.private_mode.0
+        if self.inner.catalog.backend() == ComputeBackend::AppleMps
+            || !request.job.private_mode.0
             || request.stages.len() != 1
             || request.stages[0].engine_id != crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
         {
             return Err(SchedulerError::InvalidJob);
         }
         let guard = self.inner.try_claim_job(&request.job.id)?;
-        Ok(self.submit_claimed(request, options, guard, Some(session)))
+        Ok(self.submit_claimed(request, options, guard, Some(session), None))
     }
 
     fn submit_claimed(
@@ -315,6 +334,7 @@ impl Scheduler {
         options: SubmitOptions,
         guard: ActiveJobGuard,
         recovery: Option<RecoverySession>,
+        apple_resume: Option<Arc<EngineInstaller>>,
     ) -> JobHandle {
         let cancel = CancellationToken::new();
         let inner = self.inner.clone();
@@ -322,7 +342,13 @@ impl Scheduler {
         let worker = tokio::spawn(async move {
             let _active_guard = guard;
             let result = inner
-                .run(request, options, token, recovery.as_ref())
+                .run(
+                    request,
+                    options,
+                    token,
+                    recovery.as_ref(),
+                    apple_resume.as_deref(),
+                )
                 .await?;
             if matches!(result.state, JobState::Completed | JobState::Cancelled) {
                 if let Some(session) = recovery {
@@ -348,12 +374,28 @@ impl Scheduler {
         options: SubmitOptions,
         engine_env: &BTreeMap<OsString, OsString>,
     ) -> Result<JobHandle, SchedulerError> {
+        self.resume_with_installer(job_id, options, engine_env, None)
+    }
+
+    pub fn resume_with_installer(
+        &self,
+        job_id: &str,
+        options: SubmitOptions,
+        engine_env: &BTreeMap<OsString, OsString>,
+        installer: Option<Arc<EngineInstaller>>,
+    ) -> Result<JobHandle, SchedulerError> {
         let guard = self.inner.try_claim_job(job_id)?;
         let stored = self
             .inner
             .sqlite
             .load_resumable_job(job_id)
             .map_err(|_| SchedulerError::NotResumable)?;
+        let apple = self.inner.catalog.backend() == ComputeBackend::AppleMps;
+        let apple_resume = if apple {
+            Some(installer.ok_or(SchedulerError::NotResumable)?)
+        } else {
+            None
+        };
         let stages = stored
             .stages
             .into_iter()
@@ -368,23 +410,46 @@ impl Scheduler {
                     min_tile_size: stage.min_tile_size.unwrap_or(1).max(1),
                     ..OomBackoffPolicy::for_engine(&stage.engine_id)
                 };
-                VideoStage {
-                    stage: stage.stage,
-                    stage_id: stage.stage_id,
-                    engine_id: stage.engine_id,
-                    command: EngineCommand {
+                let command = if apple {
+                    // A saved job may describe a stage, never an executable.
+                    // Require the same FFV1 check as a new Apple pipeline.
+                    self.inner
+                        .catalog
+                        .gpu_requirement(&stage.engine_id, Some(stage.stage), 0)
+                        .map_err(|_| SchedulerError::NotResumable)?;
+                    if !stage.program.as_os_str().is_empty()
+                        || !stage.args.is_empty()
+                        || stage.params.contains_key(CHECKPOINT_PARAM)
+                        || !matches!(&stage.validation, ArtifactValidation::Media(expected)
+                            if expected.video_codec.as_deref() == Some("ffv1"))
+                    {
+                        return Err(SchedulerError::NotResumable);
+                    }
+                    EngineCommand {
+                        env: engine_env.clone(),
+                        program: PathBuf::new(),
+                        args: Vec::new(),
+                    }
+                } else {
+                    EngineCommand {
                         env: engine_env.clone(),
                         program: stage.program,
                         args: stage.args,
-                    },
+                    }
+                };
+                Ok(VideoStage {
+                    stage: stage.stage,
+                    stage_id: stage.stage_id,
+                    engine_id: stage.engine_id,
+                    command,
                     artifact_name: stage.artifact_name,
                     params: stage.params,
                     backoff,
                     required_vram_mb: stage.required_vram_mb,
                     validation: stage.validation,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, SchedulerError>>()?;
         let request = JobRequest {
             job: stored.job,
             stages,
@@ -394,7 +459,7 @@ impl Scheduler {
             subtitle_output: None,
             priority: 0,
         };
-        Ok(self.submit_claimed(request, options, guard, None))
+        Ok(self.submit_claimed(request, options, guard, None, apple_resume))
     }
 
     pub async fn run_preview_sample(
@@ -542,7 +607,7 @@ impl Scheduler {
             let report = self
                 .inner
                 .accept_preview_attempt(&mut workspace, raw_report)?;
-            if report.available_before_mb.is_some() {
+            if report.gpu_checked {
                 lease.confirm_recovered();
             }
 
@@ -554,6 +619,10 @@ impl Scheduler {
                 }
                 AttemptDisposition::Failed { code, message } => {
                     workspace.cleanup()?;
+                    let message = match self.inner.stage_failure(code) {
+                        SchedulerError::StageFailed => message,
+                        detail => detail.to_string(),
+                    };
                     return Err(PipelineError::EngineFailed {
                         code: format!("{code:?}"),
                         message,
@@ -673,17 +742,90 @@ struct LocalBranch<'a> {
 }
 
 impl SchedulerInner {
+    fn resolve_apple_resume_command(
+        &self,
+        installer: &EngineInstaller,
+        stage: &VideoStage,
+    ) -> Result<EngineCommand, SchedulerError> {
+        if matches!(
+            stage.engine_id.as_str(),
+            crate::pipeline::MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID
+                | crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
+        ) && !self
+            .supervisor
+            .media_tools
+            .get()
+            .supported_codecs()
+            .contains(&VideoCodec::H264)
+        {
+            return Err(SchedulerError::AppleKiyoNeedsH264);
+        }
+        let mut command = installer
+            .resolve_engine_command(&stage.engine_id)
+            .map_err(|_| SchedulerError::AppleResumeEngineUnavailable)?;
+        if command
+            .env
+            .get(OsStr::new("HINOMO_COMPUTE_BACKEND"))
+            .and_then(|s| s.to_str())
+            != Some("apple_mps")
+        {
+            return Err(SchedulerError::NotResumable);
+        }
+        // Preserve the current installer's backend, source and weight settings.
+        for (key, value) in &stage.command.env {
+            command
+                .env
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        Ok(command)
+    }
+
+    // Only the structured IPC code can be exposed here. The engine's free-form
+    // text may contain private paths or transcript content.
+    fn stage_failure(&self, code: EngineErrorCode) -> SchedulerError {
+        match (self.catalog.backend(), code) {
+            (ComputeBackend::AppleMps, EngineErrorCode::ModelMissing) => {
+                SchedulerError::AppleModelMissing
+            }
+            (ComputeBackend::AppleMps, EngineErrorCode::Oom) => SchedulerError::AppleOutOfMemory,
+            _ => SchedulerError::StageFailed,
+        }
+    }
+
+    fn after_oom(
+        &self,
+        mut policy: OomBackoffPolicy,
+        attempt: u32,
+        current: OomParameters,
+    ) -> OomDecision {
+        // SeedVR2 on MPS cannot swap blocks to the CPU. Only retry when a
+        // supported parameter (e.g. batch or tile size) can still be reduced.
+        if self.catalog.backend() == ComputeBackend::AppleMps {
+            policy.swap_step = 0;
+            policy.enable_staged_backoff = false;
+        }
+        policy.after_oom(attempt, current)
+    }
+
     fn accept_preview_attempt(
         &self,
         workspace: &mut crate::privacy::PrivateWorkspace,
         raw_report: Result<AttemptReport, crate::supervisor::SupervisorError>,
     ) -> Result<AttemptReport, PipelineError> {
-        match self.gpu.accept_attempt(workspace.path(), raw_report) {
+        match self
+            .gpu
+            .accept_attempt(workspace.path(), raw_report, self.catalog.backend())
+        {
             Ok(report) => Ok(report),
             Err(SchedulerError::GpuUnavailable) => {
                 workspace.preserve_unconfirmed();
                 Err(PipelineError::GpuUnavailable)
             }
+            Err(error @ SchedulerError::AppleMemoryPressure) => Err(PipelineError::EngineFailed {
+                code: "MEMORY_PRESSURE".into(),
+                message: error.to_string(),
+            }),
             Err(_) => Err(PipelineError::EngineFailed {
                 code: "ENGINE_CRASH".into(),
                 message: "preview Engine execution failed".into(),
@@ -713,7 +855,25 @@ impl SchedulerInner {
         options: SubmitOptions,
         user_cancel: CancellationToken,
         recovery: Option<&RecoverySession>,
+        apple_resume: Option<&EngineInstaller>,
     ) -> Result<JobResult, SchedulerError> {
+        if self.catalog.backend() == ComputeBackend::AppleMps
+            && ((request.stages.is_empty() && request.stt.is_none())
+                || request
+                    .stages
+                    .iter()
+                    .any(|stage| stage.params.contains_key(CHECKPOINT_PARAM))
+                || request.translation.is_some()
+                || request.subtitle_output.as_ref().is_some_and(|opts| {
+                    request.stt.is_none()
+                        || !(opts.write_srt || opts.dual_subtitles || opts.soft_mux)
+                        || (opts.dual_subtitles && request.stt_translation.is_none())
+                        || (opts.soft_mux
+                            && (request.stages.is_empty() || options.final_encode.is_none()))
+                }))
+        {
+            return Err(SchedulerError::InvalidJob);
+        }
         if !request.stages.is_empty() || request.stt.is_some() {
             self.gpu.check_tree()?;
         }
@@ -746,7 +906,6 @@ impl SchedulerInner {
             stage.params.remove("backoff");
             stage.backoff = stage
                 .backoff
-                .with_engine_floor(&stage.engine_id)
                 .with_effective_constraint(defaults)
                 .with_effective_constraint(&stage.params);
         }
@@ -811,15 +970,37 @@ impl SchedulerInner {
             || request.stt_translation.is_some();
         let mut state = JobStateMachine::new(!request.stages.is_empty(), subtitles_enabled)
             .map_err(|_| SchedulerError::InvalidJob)?;
+        let workspace_root = if job.private_mode.0 {
+            self.private.root()
+        } else {
+            &self.work_root
+        };
         disk::preflight(
-            if job.private_mode.0 {
-                self.private.root()
-            } else {
-                &self.work_root
-            },
+            workspace_root,
             &output_directory,
             !request.stages.is_empty() || options.final_encode.is_some(),
         )?;
+        let checkpoints = if job.private_mode.0 || request.stages.is_empty() {
+            Vec::new()
+        } else {
+            self.sqlite.checkpoints(&job.id)?
+        };
+        // A saved prefix must pass media validation in run_video before we can
+        // tell which FFV1 files still need space. Keep the early check for new jobs.
+        if self.catalog.backend() == ComputeBackend::AppleMps
+            && !request.stages.is_empty()
+            && checkpoints.is_empty()
+        {
+            disk::preflight_apple(
+                &self.supervisor.media_tools.get(),
+                workspace_root,
+                job,
+                &request.stages,
+                0,
+                &user_cancel,
+            )
+            .await?;
+        }
         state.start().map_err(|_| SchedulerError::State)?;
         let machine = Arc::new(Mutex::new(state));
         let mut private_workspace = if job.private_mode.0 {
@@ -828,10 +1009,13 @@ impl SchedulerInner {
             None
         };
         let mut recovery_meta = if let Some(private) = private_workspace.as_ref().filter(|_| {
-            request
-                .stages
-                .iter()
-                .any(|stage| stage.engine_id == crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID)
+            // The Apple adapter uses a single pass. Never retain a private
+            // workspace for a CUDA staged checkpoint that cannot be resumed.
+            self.catalog.backend() == ComputeBackend::Cuda
+                && request
+                    .stages
+                    .iter()
+                    .any(|stage| stage.engine_id == crate::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID)
         }) {
             let contract = OutputContract {
                 final_codec: options
@@ -870,6 +1054,7 @@ impl SchedulerInner {
         } else {
             let proposed = self.work_root.join(Uuid::new_v4().to_string());
             fs::create_dir(&proposed)?;
+            let bundled = self.catalog.backend() == ComputeBackend::AppleMps;
             let stored_plan: Vec<StoredStagePlan> = request
                 .stages
                 .iter()
@@ -877,8 +1062,16 @@ impl SchedulerInner {
                     stage: stage.stage,
                     stage_id: stage.stage_id.clone(),
                     engine_id: stage.engine_id.clone(),
-                    program: stage.command.program.clone(),
-                    args: stage.command.args.clone(),
+                    program: if bundled {
+                        PathBuf::new()
+                    } else {
+                        stage.command.program.clone()
+                    },
+                    args: if bundled {
+                        vec![]
+                    } else {
+                        stage.command.args.clone()
+                    },
                     artifact_name: stage.artifact_name.clone(),
                     params: stage.params.clone(),
                     validation: stage.validation.clone(),
@@ -984,6 +1177,8 @@ impl SchedulerInner {
                 let result = self
                     .run_video(
                         &request,
+                        &checkpoints,
+                        apple_resume,
                         &workspace,
                         &source_path,
                         &machine,
@@ -1096,7 +1291,11 @@ impl SchedulerInner {
                             } else {
                                 Some(format!(
                                     "encoding {} with audio passthrough",
-                                    final_encode.codec.encoder()
+                                    final_encode
+                                        .media_tools
+                                        .video_backend()
+                                        .encoder(final_encode.codec)
+                                        .unwrap_or_else(|_| final_encode.codec.codec_name())
                                 ))
                             },
                         });
@@ -1270,9 +1469,9 @@ impl SchedulerInner {
         }
         let report = self
             .gpu
-            .accept_attempt(workspace, raw_report)
+            .accept_attempt(workspace, raw_report, self.catalog.backend())
             .map_err(|e| (e, None))?;
-        if report.available_before_mb.is_some() {
+        if report.gpu_checked {
             lease.confirm_recovered();
         }
         drop(lease);
@@ -1291,8 +1490,8 @@ impl SchedulerInner {
             AttemptDisposition::Cancelled => {
                 Err((SchedulerError::Cancelled, Some(Box::new(report))))
             }
-            AttemptDisposition::Failed { .. } => {
-                Err((SchedulerError::StageFailed, Some(Box::new(report))))
+            AttemptDisposition::Failed { code, .. } => {
+                Err((self.stage_failure(code), Some(Box::new(report))))
             }
         }
     }
@@ -1310,6 +1509,8 @@ impl SchedulerInner {
     async fn run_video(
         &self,
         request: &JobRequest,
+        checkpoints: &[StoredCheckpoint],
+        apple_resume: Option<&EngineInstaller>,
         workspace: &Path,
         source_path: &Path,
         machine: &Machine,
@@ -1323,12 +1524,27 @@ impl SchedulerInner {
             if request.stages.is_empty() {
                 return Ok(());
             }
-            let checkpoints = if request.job.private_mode.0 {
-                Vec::new()
-            } else {
-                self.sqlite.checkpoints(&request.job.id)?
+            // Engine progress may reach 100% before validation or a retry. Report the
+            // verified prefix only after accepting a saved artifact or committing a new one.
+            let report_checkpoint = |index: usize, reused: bool| {
+                if let Some(tx) = progress {
+                    let _ = tx.send(JobProgressUpdate {
+                        job_id: request.job.id.clone(),
+                        stage_id: request.stages[index].stage_id.clone(),
+                        phase: if reused {
+                            "checkpoint_reused"
+                        } else {
+                            "checkpoint_saved"
+                        }
+                        .into(),
+                        completed: (index + 1) as u64,
+                        total: request.stages.len() as u64,
+                        message: (reused && !request.job.private_mode.0)
+                            .then(|| "skipped stage using saved checkpoint".into()),
+                    });
+                }
             };
-            let mut resumable = true;
+            let mut resumable = !checkpoints.is_empty();
             for (index, stage) in request.stages.iter().enumerate() {
                 if cancel.is_cancelled() {
                     return Err(SchedulerError::Cancelled);
@@ -1356,34 +1572,31 @@ impl SchedulerInner {
                             ValidatedArtifact::from_existing(workspace, &entry.path).ok()
                         })
                     {
-                        if previous
+                        if let Ok(previous) = previous
                             .verify_media(
                                 &self.supervisor.media_tools.get(),
                                 &checkpoint_validation,
                                 std::time::Duration::from_secs(5),
                             )
                             .await
-                            .is_ok()
                         {
-                            if let Some(tx) = progress {
-                                let _ = tx.send(JobProgressUpdate {
-                                    job_id: request.job.id.clone(),
-                                    stage_id: stage.stage_id.clone(),
-                                    phase: "checkpoint_reused".into(),
-                                    completed: 1,
-                                    total: 1,
-                                    message: if request.job.private_mode.0 {
-                                        None
-                                    } else {
-                                        Some("skipped stage using saved checkpoint".into())
-                                    },
-                                });
-                            }
+                            report_checkpoint(index, true);
                             artifact = Some(previous);
                             continue;
                         }
                     }
                     resumable = false;
+                    if self.catalog.backend() == ComputeBackend::AppleMps {
+                        disk::preflight_apple(
+                            &self.supervisor.media_tools.get(),
+                            workspace,
+                            &request.job,
+                            &request.stages,
+                            index,
+                            cancel,
+                        )
+                        .await?;
+                    }
                 }
                 let source = match &artifact {
                     Some(artifact) => {
@@ -1398,6 +1611,12 @@ impl SchedulerInner {
                     request.job.clip_range
                 };
                 let mut lease = self.gpu.acquire(false, request.priority, cancel).await?;
+                // Resolve only after checkpoint validation, using the current
+                // app bundle and installation. Never run paths from SQLite.
+                let command = match apple_resume {
+                    Some(installer) => self.resolve_apple_resume_command(installer, stage)?,
+                    None => stage.command.clone(),
+                };
 
                 let mut attempt = 1;
                 let mut backoff_delta = None;
@@ -1427,7 +1646,7 @@ impl SchedulerInner {
                         .supervisor
                         .execute_with_events(
                             AttemptRequest {
-                                command: stage.command.clone(),
+                                command: command.clone(),
                                 job_id: request.job.id.clone(),
                                 stage_id: stage.stage_id.clone(),
                                 spec,
@@ -1446,8 +1665,10 @@ impl SchedulerInner {
                     if let Some(handle) = forwarder {
                         let _ = handle.await;
                     }
-                    let mut report = self.gpu.accept_attempt(workspace, report)?;
-                    if report.available_before_mb.is_some() {
+                    let mut report =
+                        self.gpu
+                            .accept_attempt(workspace, report, self.catalog.backend())?;
+                    if report.gpu_checked {
                         lease.confirm_recovered();
                     }
                     report.oom_backoff = backoff_delta;
@@ -1490,6 +1711,7 @@ impl SchedulerInner {
                                     &verified,
                                 )?;
                             }
+                            report_checkpoint(index, false);
                             artifact = Some(verified);
                             break;
                         }
@@ -1500,7 +1722,11 @@ impl SchedulerInner {
                             let current: OomParameters =
                                 serde_json::from_value(Value::Object(params.clone()))
                                     .map_err(|_| SchedulerError::InvalidJob)?;
-                            match stage.backoff.after_oom(attempt, current) {
+                            // SQLite compares the serialized plan byte for byte on resume.
+                            // Apply current engine limits only at retry time so old plans
+                            // (e.g. FlashVSR+ without min_tile_size) keep their original shape.
+                            let policy = stage.backoff.with_engine_floor(&stage.engine_id);
+                            match self.after_oom(policy, attempt, current) {
                                 OomDecision::Retry(delta) => {
                                     let reduced = serde_json::to_value(&delta.after)
                                         .map_err(|_| SchedulerError::InvalidJob)?;
@@ -1562,11 +1788,15 @@ impl SchedulerInner {
                                     backoff_delta = Some(delta);
                                     attempt += 1;
                                 }
-                                OomDecision::Fail => return Err(SchedulerError::StageFailed),
+                                OomDecision::Fail => {
+                                    return Err(self.stage_failure(EngineErrorCode::Oom))
+                                }
                             }
                         }
                         AttemptDisposition::Cancelled => return Err(SchedulerError::Cancelled),
-                        _ => return Err(SchedulerError::StageFailed),
+                        AttemptDisposition::Failed { code, .. } => {
+                            return Err(self.stage_failure(code))
+                        }
                     }
                 }
                 if index + 1 == request.stages.len() {
@@ -1774,7 +2004,7 @@ impl SchedulerInner {
             }
             let ready = tokio::select! { _ = cancel.cancelled() => return Err(SchedulerError::Cancelled), result = supervisor.check_available(plan.local_required_vram_mb) => result };
             match ready {
-                Ok(Some(_)) => lease.confirm_recovered(),
+                Ok(_) => lease.confirm_recovered(),
                 _ => return Ok((chunk, Err(crate::translate::TranslateError::Transport))),
             }
             let response = service
@@ -1838,7 +2068,7 @@ async fn encode_checkpoint(
 ) -> Result<ValidatedArtifact, SchedulerError> {
     let path = workspace.join(format!("checkpoint-{}.mkv", Uuid::new_v4()));
     let mut command = tools
-        .final_encode_command(source.path(), &path, NvencCodec::Hevc)
+        .final_encode_command(source.path(), &path, VideoCodec::Hevc)
         .map_err(|_| SchedulerError::InvalidJob)?;
     let end = command.args.len() - 1;
     command.args.splice(
@@ -1857,8 +2087,7 @@ async fn encode_checkpoint(
         if !status.success() {
             return Err(SchedulerError::StageFailed);
         }
-        let artifact = ValidatedArtifact::from_existing(workspace, &path)?;
-        artifact
+        let artifact = ValidatedArtifact::from_existing(workspace, &path)?
             .verify_media(tools, validation, std::time::Duration::from_secs(5))
             .await?;
         Ok(artifact)
@@ -1959,7 +2188,12 @@ async fn publish_encoded_outputs(
             &destination,
             final_encode.codec,
         ) {
-        Ok(command) => command,
+        Ok(mut command) => {
+            if let Some(end_ms) = video.ffv1_duration_ms {
+                command.keep_checkpoint_end(end_ms);
+            }
+            command
+        }
         Err(_) => {
             if let Some(temp) = &temp_mux_srt {
                 let _ = fs::remove_file(temp);

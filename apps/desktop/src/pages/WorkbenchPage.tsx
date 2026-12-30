@@ -13,7 +13,7 @@ import { EyeIcon, PlayIcon } from "@heroicons/react/24/outline";
 import { isTauriRuntime } from "../lib/tauriBridge";
 import type { EngineCatalogItem } from "../lib/types";
 import { styles, type WorkbenchPageProps } from "./workbench/types";
-import { runDisabled, previewDisabled } from "./workbench/selectors";
+import { runDisabled, previewButtonState } from "./workbench/selectors";
 
 import { useWorkbenchDraft } from "./workbench/useWorkbenchDraft";
 import { useWorkbenchJobs } from "./workbench/useWorkbenchJobs";
@@ -25,12 +25,15 @@ import { PipelineSettings } from "./workbench/PipelineSettings";
 import { SubtitleSettings } from "./workbench/SubtitleSettings";
 
 export default function WorkbenchPage({
+  mac,
+  ffmpegStatus,
   isVisible,
   operations,
   cancelling,
   onCancelling,
   engines,
   enginesLoaded = false,
+  engineLoadFailed = false,
   jobs,
   translationProfiles,
   termDictionaries,
@@ -46,9 +49,13 @@ export default function WorkbenchPage({
   onAppendActivity,
 }: WorkbenchPageProps) {
   const draft = useWorkbenchDraft({
+    mac,
+    ffmpegStatus,
     isVisible,
     operations,
     engines,
+    enginesLoaded,
+    engineLoadFailed,
     translationProfiles,
     termDictionaries,
     privateMode,
@@ -77,6 +84,7 @@ export default function WorkbenchPage({
   } = draft;
   const { isSubmittingJob, hasRunningJob, registerResumedJob } = jobsState;
   const { missingActiveEngines, handleRunPreviewSample, handleSubmitJob } = actions;
+  const previewButton = previewButtonState(isRunningPreview, hasRunningJob, draft.preview.needsVideoStage, draft.preview.blockReason);
 
   const installButton = (engine?: EngineCatalogItem) => engine && missingActiveEngines.includes(engine) && (
     <Button label={t("installInline")} size="sm" variant="secondary"
@@ -117,7 +125,7 @@ export default function WorkbenchPage({
     <Layout
       height="fill"
       header={
-        <PrivateRecoveryBanner
+        !mac && <PrivateRecoveryBanner
           outputDirectory={sameAsSource ? "" : privateOutputDirectory}
           sameAsSource={sameAsSource}
           onJobResumed={registerResumedJob}
@@ -233,7 +241,7 @@ export default function WorkbenchPage({
                                     <Banner
                                       status="info"
                                       title={t("noEnginesTitle")}
-                                      description={t("noEnginesDesc")}
+                                      description={t(mac ? "macInstall" : "noEnginesDesc")}
                                       endContent={
                                         <Button
                                           label={t("goToEngines")}
@@ -289,7 +297,8 @@ export default function WorkbenchPage({
                                   variant="primary"
                                   icon={<Icon icon={PlayIcon} size="sm" />}
                                   isLoading={isSubmittingJob}
-                                  isDisabled={runDisabled(isProbing, isSubmittingJob)}
+                                  isDisabled={Boolean(draft.preview.blockReason) || runDisabled(isProbing, isSubmittingJob)}
+                                  tooltip={draft.preview.blockReason && t(draft.preview.blockReason)}
                                   onClick={handleSubmitJob}
                                 />
                                 <Button
@@ -297,12 +306,8 @@ export default function WorkbenchPage({
                                   variant="secondary"
                                   icon={<Icon icon={EyeIcon} size="sm" />}
                                   isLoading={isRunningPreview}
-                                  isDisabled={previewDisabled(isRunningPreview, hasRunningJob)}
-                                  tooltip={
-                                    hasRunningJob
-                                      ? t("busy")
-                                      : undefined
-                                  }
+                                  isDisabled={previewButton.disabled}
+                                  tooltip={previewButton.reason && t(previewButton.reason)}
                                   onClick={() => void handleRunPreviewSample()}
                                 />
                               </Stack>

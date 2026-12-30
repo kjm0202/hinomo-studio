@@ -1,9 +1,10 @@
 import { PortableUpdate, RecoveryGuidance, type PortableControl } from "../components/PortableUpdate";
+import { exportCodecs, isMacBackend, isMacDiffu, macExperimentHint, macMemoryWarning, needsMacH264 } from "../lib/platform";
 import { appVersionLabel, currentAppVersionLabel } from "../lib/appUpdate";
 import { formatFfmpegProgress } from "../lib/i18n";
 import { HelpHint } from "../components/HelpHint";
 import { stageNames, useTranslation } from "../lib/language";
-import { type CategoryKey, installationCounts, sourceGroup, sourcePresentation, withEngineFolder } from "../lib/engineSettings";
+import { type CategoryKey, engineInstallToast, installationCounts, sourceGroup, sourcePresentation, withEngineFolder } from "../lib/engineSettings";
 import { useMemo, useEffect, useState, type CSSProperties } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
@@ -151,12 +152,15 @@ function EngineFolders({ engine, busy, changePaths }: {
   const paths = engine.paths;
   if (!paths) return null;
   const source = sourcePresentation(paths.source_origin);
+  const modelOnly = isMacDiffu(engine);
   const choose = async (field: keyof EnginePaths, title?: string) => {
-    if (busy) return;
+    if (busy || (modelOnly && field !== "custom_model_dir")) return;
     try {
       const selected = title ? await pickDirectory(title) : null;
       if (title && !selected) return;
-      await changePaths(engine.id, withEngineFolder(paths.settings, field, selected));
+      await changePaths(engine.id, modelOnly
+        ? { custom_root: null, external_source_dir: null, custom_model_dir: selected }
+        : withEngineFolder(paths.settings, field, selected));
     } catch (error) {
       showToast({ body: String(error), uniqueID: "engine-path-error" });
     }
@@ -179,7 +183,7 @@ function EngineFolders({ engine, busy, changePaths }: {
               <Text type="supporting" color="secondary">{t("sourceInfo")}</Text>
             )}
           </VStack>
-          {!source.locked && (
+          {!source.locked && !modelOnly && (
             <HStack gap={2} wrap="wrap">
               <Button size="sm" variant="secondary" label={t("manageRoot")} isDisabled={busy}
                 onClick={() => void choose("custom_root", t("manageRoot"))} />
@@ -279,7 +283,9 @@ function EngineSettingsContent({
   const [licenseDialogId, setLicenseDialogId] = useState<string | null>(
     initialEngine?.installable && !initialEngine.byob ? initialEngine.id : null
   );
-  const licenseDialogEngine = engines.find(engine => engine.id === licenseDialogId) ?? null;
+  const licenseDialogEngine = engines.find(engine => engine.id === licenseDialogId &&
+    engine.unavailable_reason !== "insufficient_unified_memory") ?? null;
+  const macDiffuDialog = isMacDiffu(licenseDialogEngine);
   const pathsLocked = (id: string) => pathLocks.has(sourceGroup(id));
   const savingInstallPaths = licenseDialogId !== null && pathsLocked(licenseDialogId);
   const [acceptedFor, setAcceptedFor] = useState<string | null>(null);
@@ -318,6 +324,8 @@ function EngineSettingsContent({
     activeCategory !== "term_dictionaries";
 
   const t = useTranslation();
+  const mac = isMacBackend(engines, ffmpegStatus ?? null);
+  const codecs = exportCodecs(mac, ffmpegStatus);
   const [showPlanned, setShowPlanned] = useState(false);
   const visibleEngines = useMemo(() => engines.filter(engine => showPlanned || engine.entrypoint || engine.byob), [showPlanned, engines]);
   const filteredEngines = useMemo(
@@ -383,17 +391,13 @@ function EngineSettingsContent({
     try {
       await onInstall(target.id);
       await onRefreshEngines();
-      onAppendActivity(`Installed Engine ${target.display_name} (${target.id})`);
-      showToast({
-        body: `${target.display_name} installed into an isolated uv environment.`,
-        uniqueID: `install-ok-${target.id}`,
-      });
+      const notice = engineInstallToast(target, t, { ok: true });
+      onAppendActivity(notice.body);
+      showToast(notice);
     } catch (error) {
-      showToast({
-        body: error instanceof Error ? error.message : String(error),
-        type: "error",
-        uniqueID: `install-err-${target.id}`,
-      });
+      const notice = engineInstallToast(target, t, { ok: false, error });
+      if (notice.type === "info") onAppendActivity(notice.body);
+      showToast(notice);
     } finally {
       setEngineBusy(target.id, false);
     }
@@ -648,6 +652,7 @@ function EngineSettingsContent({
       </Heading>
       <List density="spacious">
         {CATEGORY_ITEMS.map((item) => {
+          if (mac && item.key !== "all" && !engines.some(engine => engine.stage === item.key)) return null;
           const count =
             item.key === "all"
               ? visibleEngines.length
@@ -744,9 +749,9 @@ function EngineSettingsContent({
         <Text type="supporting" color="secondary">
           {t("installed")} · {counts.installed} / {counts.total}
         </Text>
-        <Text type="supporting" color="secondary">
+        {!mac && <Text type="supporting" color="secondary">
           {t("optionalSdk")} · {counts.registered} / {counts.optional}
-        </Text>
+        </Text>}
         <Button
           label={t("refreshStatus")}
           size="sm"
@@ -849,7 +854,7 @@ function EngineSettingsContent({
                         ? "Configure OpenAI-compatible remote (HTTPS) and local loopback endpoints. API keys are stored exclusively in the OS Keyring."
                         : activeCategory === "term_dictionaries"
                           ? "Manage fixed source => target glossary pairs injected into dual translation prompts."
-                          : "Each AI Engine runs in its own uv-isolated virtual environment under the app data directory without modifying your global Python setup."}
+                          : t("engineEnvironment")}
                     </Text>
                   </VStack>
                   {activeCategory === "translation_profiles" && (
@@ -1052,7 +1057,7 @@ function EngineSettingsContent({
                           : t(
                               ffmpegStatus.auto_install_supported
                                 ? "ffmpegMissingDesc"
-                                : "ffmpegManualDesc"
+                                : mac ? "macFfmpeg" : "ffmpegManualDesc"
                             )
                   }
                   endContent={
@@ -1086,14 +1091,14 @@ function EngineSettingsContent({
               <VStack gap={0}>
                 <Divider />
                 <VStack gap={2} style={rowPadding}>
-                  <HStack gap={4} wrap="wrap" vAlign="center">
+                  {!mac && <HStack gap={4} wrap="wrap" vAlign="center">
                     <Text>Hinomo Studio {currentAppVersionLabel(appUpdate)}</Text>
                     <Text type="supporting">{appStatus}</Text>
                     <Button size="sm" variant="secondary" label={t("checkAppUpdate")}
                       isLoading={appChecking} isDisabled={!isTauriRuntime() || appChecking || checking || portable.running}
                       onClick={onCheckAppUpdate} />
                     {hasNewAppVersion && <PortableUpdate control={portable} />}
-                  </HStack>
+                  </HStack>}
                   <HStack gap={4} wrap="wrap" vAlign="center">
                     <Button size="sm" variant="secondary" icon={<Icon icon={ArrowPathIcon} size="xsm" />}
                       label={t("checkUpdates")} isLoading={checking} isDisabled={!isTauriRuntime() || checking}
@@ -1101,7 +1106,7 @@ function EngineSettingsContent({
                     <Switch label={t("autoCheckUpdates")} value={!privateMode && (appUpdate?.auto_check_updates ?? report?.auto_check_updates ?? true)}
                       isDisabled={privateMode || checking || appChecking || portable.running || !isTauriRuntime()}
                       onChange={enabled => void updateReport(setAutoCheckUpdates(enabled))} />
-                    <Switch label={t("showPlanned")} value={showPlanned} onChange={setShowPlanned} />
+                    {!mac && <Switch label={t("showPlanned")} value={showPlanned} onChange={setShowPlanned} />}
                   </HStack>
                   {privateMode && <Text type="supporting">{t("privateUpdates")}</Text>}
                   {checkFailed && <Text type="supporting">{t("updateUnavailable")}</Text>}
@@ -1112,7 +1117,9 @@ function EngineSettingsContent({
                   const isBusy = Boolean(busyEngineIds[engine.id]) || engineOps.length > 0;
                   const pathBusy = pathsLocked(engine.id);
                   const isByobExpanded = expandedByobId === engine.id;
-                  const experimental = engine.id === "watermark-diffueraser";
+                  const extraSetup = !mac && engine.id === "watermark-diffueraser";
+                  const hint = macExperimentHint(engine);
+                  const blocked = macMemoryWarning(engine);
                   const update = checkFailed ? undefined : report?.engines[engine.id];
                   return (
                     <VStack key={engine.id} gap={0}>
@@ -1125,10 +1132,11 @@ function EngineSettingsContent({
                                   {engine.id === "upscale-flashvsr-plus" ? "FlashVSR+" : engine.display_name}
                                 </Text>
                                 {!engine.entrypoint && !engine.byob && <Text>{t("planned")}</Text>}
-                                {engine.installable && !experimental && (
+                                {hint && <Text type="label">{t("macExperimental")}</Text>}
+                                {engine.installable && !extraSetup && !hint && (
                                   <Text type="label">{t("oneClickBadge")}</Text>
                                 )}
-                                {experimental && (
+                                {extraSetup && (
                                   <Text type="label">{t("extraSetupBadge")}</Text>
                                 )}
                                 {engine.non_commercial && <Badge label={t("noncommercial")} variant="warning" />}
@@ -1144,18 +1152,21 @@ function EngineSettingsContent({
                               <Text type="body">
                                 {t("runtime")} · {t(engine.installed ? "installed" : "uninstalled")} · {formatBytes(engine.disk_bytes)}
                               </Text>
-                              {experimental && (
+                              {extraSetup && (
                                 <Text type="supporting" color="secondary">
                                   {t("extraSetupDiffueraser")}
                                 </Text>
                               )}
+                              {hint && !blocked && <Text type="supporting">{t(hint)}</Text>}
                               {engine.weights_note && <Text type="supporting">{engine.weights_note}</Text>}
                               </>
                               )}
                               {engine.id === "watermark-propainterx" && <Banner status="warning" title={t("license")} />}
+                              {isMacDiffu(engine) && <Banner status="warning" title={t("macDiffuLicense")} />}
                               <Text type="supporting" color="secondary">
-                                {t(stageNames[engine.stage])} · {t("minVram")}{" "}
-                                {engine.min_vram_mb} MB <HelpHint topic="vramHint" />
+                                {t(stageNames[engine.stage])} · {mac ? "Apple MPS" : <>
+                                  {t("minVram")} {engine.min_vram_mb} MB <HelpHint topic="vramHint" />
+                                </>}
                               </Text>
                               <Text type="supporting" color="secondary">
                                 {t("engineLicense")} · {engine.license} <HelpHint topic="licenseHint" />
@@ -1208,6 +1219,8 @@ function EngineSettingsContent({
                                 icon={<Icon icon={TrashIcon} size="xsm" />}
                                 onClick={() => handleUninstall(engine)}
                               />
+                            ) : blocked ? (
+                              <Button label={t("install")} size="sm" isDisabled tooltip={t(blocked)} />
                             ) : engine.installable ? (
                               <Button
                                 label={t("install")}
@@ -1232,8 +1245,13 @@ function EngineSettingsContent({
                           </HStack>
                         </HStack>
 
+                        {blocked && <Banner status="warning" title={t(blocked)} />}
+                        {mac && engine.unavailable_reason === "missing_resources" && <Banner status="warning" title={t("macResources")} />}
+                        {mac && engine.unavailable_reason === "metal_unavailable" && <Banner status="warning" title={t("macMetalMissing")} />}
+                        {mac && engine.stage !== "speech_recognition" && ffmpegStatus?.available && !codecs.length && <Banner status="warning" title={t("macNoEncoder")} />}
+                        {mac && codecs.length > 0 && needsMacH264(engine.id) && !codecs.includes("h264") && <Banner status="warning" title={t("macVideoMissing")} />}
                         {engine.paths && <EngineFolders engine={engine} busy={isBusy || pathBusy} changePaths={changePaths} />}
-                        {engine.installed && engine.paths?.source_missing && (
+                        {!blocked && engine.installed && engine.paths?.source_missing && (
                           <HStack>
                             <Button label={t("addSource")} size="sm" variant="primary" isLoading={isBusy} isDisabled={pathBusy}
                               onClick={() => handleOpenInstallDialog(engine)} />
@@ -1538,7 +1556,7 @@ function EngineSettingsContent({
           <VStack gap={3} style={installForm}>
             <DialogHeader
               title={t("install") + " · " + licenseDialogEngine.display_name}
-              subtitle={`Engine ID: ${licenseDialogEngine.id}`}
+              subtitle={`${t("engineIdLabel")} · ${licenseDialogEngine.id}`}
               onOpenChange={(open) => {
                 if (!open) setLicenseDialogId(null);
               }}
@@ -1548,7 +1566,7 @@ function EngineSettingsContent({
                 {t("engineLicense")} · {licenseDialogEngine.license}
               </Text>
               <Text type="supporting" color="secondary">
-                {t("minVram")} · {licenseDialogEngine.min_vram_mb} MB
+                {mac ? t("macTitle") : <>{t("minVram")} · {licenseDialogEngine.min_vram_mb} MB</>}
               </Text>
               <InstallEstimates engine={licenseDialogEngine} />
               {licenseDialogEngine.paths && (
@@ -1560,8 +1578,8 @@ function EngineSettingsContent({
                   <Divider />
                 </>
               )}
-              {licenseDialogEngine.id === "watermark-propainterx" ? (
-                <Banner status="warning" title={t("license")} />
+              {macDiffuDialog || licenseDialogEngine.id === "watermark-propainterx" ? (
+                <Banner status="warning" title={t(macDiffuDialog ? "macDiffuLicense" : "license")} />
               ) : licenseDialogEngine.non_commercial && (
                 <Banner
                   status="warning"
@@ -1573,7 +1591,8 @@ function EngineSettingsContent({
             <VStack gap={2} style={{ flexShrink: 0 }}>
               <Divider />
               <CheckboxInput
-                label={licenseDialogEngine.id === "watermark-propainterx" ? t("accept") : t("installConsent").replace("{license}", licenseDialogEngine.license)}
+                label={macDiffuDialog ? t("macDiffuConsent") : licenseDialogEngine.id === "watermark-propainterx"
+                  ? t("accept") : t("installConsent").replace("{license}", licenseDialogEngine.license)}
                 value={licenseAccepted}
                 isDisabled={savingInstallPaths}
                 onChange={accepted => setAcceptedFor(accepted ? selection : null)}

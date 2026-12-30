@@ -117,6 +117,7 @@ export const ENGINE_LABELS: Record<string, string> = {
   "watermark-lama": "LaMa",
   "watermark-diffueraser": "DiffuEraser",
   "mosaic-kukkiri-kiyo-v4": "kukkiri kiyo-v4",
+  "mosaic-lada-basicvsrpp": "lada BasicVSR++",
   "mosaic-kukkiri-kiyo-ltx-v12": "kukkiri kiyo-ltx-v1.2 (LTX-2.5)",
   "upscale-tspan": "TSPAN",
   "upscale-seedvr2-3b": "SeedVR2 3B FP8",
@@ -124,12 +125,15 @@ export const ENGINE_LABELS: Record<string, string> = {
 };
 
 export interface WorkbenchPageProps {
+  mac: boolean;
+  ffmpegStatus: import("../../lib/types").FfmpegStatus | null;
   isVisible: boolean;
   operations: OperationSnapshot[];
   cancelling: ReadonlySet<string>;
   onCancelling: (id: string, pending: boolean) => void;
   engines: EngineCatalogItem[];
   enginesLoaded?: boolean;
+  engineLoadFailed?: boolean;
   jobs: JobSummary[];
   translationProfiles: TranslationProfileView[];
   termDictionaries: TermDictionary[];

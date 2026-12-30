@@ -1,4 +1,4 @@
-"""upscale-seedvr2-7b Engine: SeedVR2 7B FP8 video upscaler (IPC v1)."""
+"""SeedVR2 7B video upscaler (IPC v1)."""
 
 import sys
 from pathlib import Path

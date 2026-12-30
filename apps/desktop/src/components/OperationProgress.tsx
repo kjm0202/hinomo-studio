@@ -6,6 +6,7 @@ import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Text } from "@astryxdesign/core/Text";
 import { useToast } from "@astryxdesign/core/Toast";
 import { useTranslation } from "../lib/language";
+import { macExperimentHint } from "../lib/platform";
 import { formatElapsed, formatEstimatedGb, formatEta, formatSpeed } from "../lib/operationState";
 import { cancelEngineInstall, cancelPreviewSample, formatBytes } from "../lib/tauriBridge";
 import type { EngineCatalogItem, OperationSnapshot } from "../lib/types";
@@ -77,19 +78,22 @@ export function OperationProgress({ operation, name, cancelling, onCancelling }:
 }
 
 export function estimatedWeights(engine: EngineCatalogItem) {
-  return engine.estimated_weights_gb ?? (engine.id === "mosaic-kukkiri-kiyo-ltx-v12" ? 17 : null);
+  return engine.estimated_weights_gb ??
+    (engine.id === "mosaic-kukkiri-kiyo-ltx-v12" ? (engine.compute_backend === "apple_mps" ? 16.5 : 17) : null);
 }
 
 export function InstallEstimates({ engine }: { engine: EngineCatalogItem }) {
   const t = useTranslation();
-  const ltx = engine.id === "mosaic-kukkiri-kiyo-ltx-v12";
+  const hint = macExperimentHint(engine) ?? (engine.id === "mosaic-kukkiri-kiyo-ltx-v12" ? "opLtx" : null);
   const runtime = formatEstimatedGb(engine.estimated_runtime_gb, t("opEstimate"));
   const weights = formatEstimatedGb(estimatedWeights(engine), t("opEstimate"));
   return (
     <VStack gap={1}>
       <Text>{t("runtime")} · {runtime || t("weightsUnknown")}</Text>
-      {weights && <Text>{t("opFirstRun").replace("{size}", weights)}</Text>}
-      {ltx && <Text type="supporting">{t("opLtx")}</Text>}
+      {engine.weights_ready && engine.weights_bytes > 0
+        ? <Text>{t("weights")} · {formatBytes(engine.weights_bytes)} · {t("ready")}</Text>
+        : weights && <Text>{t("opFirstRun").replace("{size}", weights)}</Text>}
+      {hint && <Text type="supporting">{t(hint)}</Text>}
     </VStack>
   );
 }

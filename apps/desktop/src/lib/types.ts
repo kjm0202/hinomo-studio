@@ -34,6 +34,7 @@ export type HardwareTier =
   | "gb24_plus";
 
 export interface HardwareTierInfo {
+  compute_backend?: "cuda" | "apple_mps";
   detected: boolean;
   tier: HardwareTier;
   tier_key: string;
@@ -51,6 +52,7 @@ export type OutputSize = { width: number; height: number };
 export type WatermarkEngineId = "watermark-lama" | "watermark-propainterx" | "watermark-diffueraser";
 
 export type MosaicEngineId =
+  | "mosaic-lada-basicvsrpp"
   | "mosaic-kukkiri-kiyo-v4"
   | "mosaic-kukkiri-kiyo-ltx-v12";
 
@@ -102,12 +104,13 @@ export type VideoStageInput =
   | {
       stage: "mosaic_restoration";
       engine_id: MosaicEngineId;
-      model?: "kiyo-v4" | "kiyo-ltx-v1.2";
+      model?: "kiyo-v4" | "kiyo-ltx-v1.2" | "basicvsrpp-v1.2";
       sensitivity?: MosaicSensitivity;
       staged_mode?: LtxStagedMode;
       staged_passes?: number;
       min_free_vram_mb?: number;
       skip_check?: boolean;
+      allow_download?: boolean;
       dry_run_restore: boolean;
     }
   | {
@@ -135,7 +138,8 @@ export type VideoStageInput =
 
 export type ResourceKind = "gpu" | "io";
 
-export type NvencCodec = "hevc" | "av1" | "h264";
+export type VideoCodec = "hevc" | "av1" | "h264";
+export type NvencCodec = VideoCodec;
 
 export type NormalizedMaskRegion = [number, number, number, number];
 
@@ -213,6 +217,8 @@ export interface UpdateReport {
 export type WeightsState = "unknown" | "missing" | "partial" | "ready";
 
 export interface EngineCatalogItem {
+  compute_backend?: "cuda" | "apple_mps";
+  unavailable_reason?: "not_installed" | "missing_resources" | "metal_unavailable" | "missing_videotoolbox" | "insufficient_unified_memory" | null;
   weights_status?: WeightsState;
   weights_managed?: boolean;
   estimated_weights_gb?: number | null;
@@ -454,6 +460,14 @@ export interface JobProgressEvent {
 }
 
 export interface SystemResourcesInfo {
+  compute_backend?: "cuda" | "apple_mps";
+  mac_hardware?: {
+    device_name: string | null;
+    chip_name: string | null;
+    cpu_cores: number | null;
+    gpu_cores: number | null;
+  };
+  unified_memory_ready?: boolean | null;
   detected: boolean;
   tier: HardwareTier;
   total_vram_mb: number;
@@ -479,6 +493,8 @@ export interface PowerActionStatusResponse {
 export type FfmpegSource = "system_path" | "bundled" | "managed" | "missing";
 
 export interface FfmpegStatus {
+  video_backend?: "nvenc" | "video_toolbox";
+  supported_codecs?: VideoCodec[];
   available: boolean;
   source: FfmpegSource;
   ffmpeg_path: string | null;

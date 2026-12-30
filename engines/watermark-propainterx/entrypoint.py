@@ -16,7 +16,6 @@ import math
 import os
 import subprocess
 import tempfile
-from fractions import Fraction
 from itertools import islice
 
 import seedvr2_runner as sdk
@@ -31,6 +30,8 @@ CODECS = {".mkv": "ffv1", ".mp4": "libx264rgb"}
 def parse_request(spec):
     source, output = Path(spec["source_media"]), Path(spec["output_path"])
     require(source.is_file() and not output.exists() and output.suffix.lower() in CODECS, "media paths")
+    if os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps" and output.suffix.lower() != ".mkv":
+        raise EngineFailure("UNSUPPORTED", "ProPainterX on Apple Silicon requires a lossless MKV checkpoint")
     p = spec["params"].copy()
     for key, default in (("fp16", True), ("allow_download", True), ("dry_run_inpaint", False)):
         require(type(p.setdefault(key, default)) is bool, key)
@@ -47,6 +48,8 @@ def parse_request(spec):
         p.get("auto_detect", {"enabled": False}), has_manual_mask=bool(p["static"])
     )
     require(p["static"] or p["cfg"]["enabled"], "mask_regions or auto_detect")
+    if os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps" and p["cfg"]["enabled"]:
+        raise EngineFailure("UNSUPPORTED", "ProPainterX on Apple Silicon requires manual masks")
     p["offline"] = spec["private_mode"] or not p["allow_download"] or os.getenv("HINOMO_OFFLINE") == "1"
     return source, output, p
 
@@ -114,6 +117,8 @@ def run_cli(session, args, cwd, offline):
             tail = log.read().lower()
             if b"out of memory" in tail:
                 raise EngineFailure("OOM", "ProPainterX out of memory")
+            if b"floatingpointerror" in tail:
+                raise EngineFailure("ENGINE_CRASH", "ProPainterX produced invalid pixel values")
             if b"modulenotfounderror" in tail or b"importerror" in tail:
                 raise EngineFailure("UNSUPPORTED", "ProPainterX dependencies unavailable")
             if b"urlerror" in tail or b"httperror" in tail or b"filenotfounderror" in tail:
@@ -171,9 +176,14 @@ def inpaint(session, batch, p, model, directory):
                 raise EngineFailure("ENGINE_CRASH", "cannot stage ProPainterX frames")
         args = [sys.executable, str(script), "-i", str(frames), "-m", str(masks), "-o", str(work / "out"),
                 "--flow_model", "raft", "--save_frames", "--mask_dilation", "0"]
+        apple = os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+        if apple:
+            args[1:1] = ["-I", "-B", str(Path(__file__).resolve().parent / "macos-arm64" / "frames.py")]
         for key in ("neighbor_length", "ref_stride", "subvideo_length", "raft_iter"):
             args.extend(["--" + key, str(p[key])])
-        if not p["fp16"]:
+        # MPS autocast can yield non-finite predictions. Older saved jobs may
+        # still request FP16, so enforce full precision at the CLI boundary too.
+        if apple or not p["fp16"]:
             args.append("--no-fp16")
         run_cli(session, args, work, True)
         for index, (rgb, mask) in enumerate(batch):
@@ -183,40 +193,35 @@ def inpaint(session, batch, p, model, directory):
             np.copyto(rgb[roi], result[:height, :width, ::-1], where=mask[roi][..., None] != 0)
 
 
-def masked_frames(session, source, stream, clip, p, detector):
+def masked_frames(session, frames, p, detector):
     cfg = p["cfg"]
     interval = cfg["sample_interval_frames"] if cfg["enabled"] else 1
     pending = []
     previous = None
 
     def flush(current):
-        for i, rgb in enumerate(pending):
+        for i, (rgb, timing) in enumerate(pending):
             check_cancel(session)
             dynamic, keep = (wm.interpolate(a, b, i / len(pending), cfg)
                              for a, b in zip(previous, current))
-            yield rgb, wm.render_mask(rgb.shape[1], rgb.shape[0], p["static"], dynamic,
-                                      p["zones"], cfg, p["mask_dilation"], keep)
+            mask = wm.render_mask(rgb.shape[1], rgb.shape[0], p["static"], dynamic,
+                                  p["zones"], cfg, p["mask_dilation"], keep)
+            yield (rgb, mask), timing
 
     index = 0
-    for frame in source.decode(stream):
+    for frame, timing in frames:
         check_cancel(session)
-        if clip:
-            ms = frame.time * 1000 if frame.time is not None else clip["start_ms"]
-            if ms < clip["start_ms"]:
-                continue
-            if ms >= clip["end_ms"]:
-                break
         rgb = frame.to_ndarray(format="rgb24").copy()
         if index % interval == 0:
             current = wm.select(detector(index, rgb), cfg, p["zones"])
             yield from flush(current)
             previous = current
             pending.clear()
-        pending.append(rgb)
+        pending.append((rgb, timing))
         index += 1
     if len(pending) > 1:
         last = pending.pop()
-        current = wm.select(detector(index-1, last), cfg, p["zones"])
+        current = wm.select(detector(index-1, last[0]), cfg, p["zones"])
         yield from flush(current)
         previous = current
         pending = [last]
@@ -238,31 +243,27 @@ def encode(session, path, output, clip, p, model, detector):
         duration = (clip["end_ms"]-clip["start_ms"])/1000 if clip else (source.duration or 0)/1e6
         total = max(1, math.ceil(duration * rate) if clip else stream.frames or math.ceil(duration * rate))
         session.progress(0, total, "detect masks")
-        if clip:
-            source.seek(clip["start_ms"] * 1000, backward=True)
         codec = CODECS[output.suffix.lower()]
         with av.open(str(output), "w") as sink:
             video = sink.add_stream(codec, rate=rate)
-            video.width, video.height = stream.width, stream.height
-            video.pix_fmt = "bgr0" if codec == "ffv1" else "rgb24"
+            context = video.codec_context
+            context.width, context.height = stream.codec_context.width, stream.codec_context.height
+            context.pix_fmt = "bgr0" if codec == "ffv1" else "rgb24"
             if codec == "libx264rgb":
-                video.options = {"crf": "0"}
-            video.time_base = Fraction(1, rate)
-            frames = masked_frames(session, source, stream, clip, p, detector)
+                context.options = {"crf": "0"}
+            writer = sdk.VideoWriter(sink, video, rate, codec == "ffv1")
+            frames = masked_frames(session, writer.decode(source, stream, clip), p, detector)
             done = 0
             while batch := list(islice(frames, p["subvideo_length"])):
-                inpaint(session, batch, p, model, output.parent)
-                for rgb, _ in batch:
+                inpaint(session, [pair for pair, _ in batch], p, model, output.parent)
+                for (rgb, _), timing in batch:
                     check_cancel(session)
                     frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
-                    frame.pts, frame.time_base = done, Fraction(1, rate)
-                    for packet in video.encode(frame):
-                        sink.mux(packet)
+                    writer.write(frame, timing)
                     done += 1
                 session.progress(done, max(done, total), "inpaint chunk")
             require(done, "empty clip")
-            for packet in video.encode(None):
-                sink.mux(packet)
+            writer.finish()
         session.progress(done, done, "inpaint complete")
 
 

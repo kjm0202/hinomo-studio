@@ -23,18 +23,37 @@ impl AppRuntime {
                 .installer
                 .status(&entry.id)
                 .map_err(|error| error.to_string())?;
-            let installable = !entry.byob
+            let installable = self.installer.installable(&entry.id);
+            let weights = self.installer.weights_status(&entry.id);
+            let unavailable_reason = if !self.apple_mps() {
+                None
+            } else if self.gpu_monitor.unified_memory_ready().is_err() {
+                Some("metal_unavailable")
+            } else if !self.catalog.meets_memory_requirement(&entry.id) {
+                Some("insufficient_unified_memory")
+            } else if !installable {
+                Some("missing_resources")
+            } else if !status.installed {
+                Some("not_installed")
+            } else if entry.stage != hinomo_core::domain::Stage::SpeechRecognition
                 && self
-                    .engines_dir
-                    .join(&entry.id)
-                    .join("pyproject.toml")
-                    .is_file();
-            let weights = hinomo_runtime::installer::engine_weights_status(
-                &self.data_dir,
-                &self.engines_dir,
-                &entry.id,
-            );
+                    .validate_video_tools(
+                        None,
+                        matches!(
+                            entry.id.as_str(),
+                            hinomo_runtime::pipeline::MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID
+                                | hinomo_runtime::pipeline::MOSAIC_KUKKIRI_LTX_ENGINE_ID
+                        ),
+                    )
+                    .is_err()
+            {
+                Some("missing_videotoolbox")
+            } else {
+                None
+            };
             items.push(EngineCatalogItem {
+                compute_backend: self.catalog.backend(),
+                unavailable_reason,
                 paths: self
                     .installer
                     .path_view(&entry.id)
@@ -59,7 +78,7 @@ impl AppRuntime {
                 resource_kind: entry.resource_kind,
                 min_vram_mb: entry.min_vram_mb,
                 entrypoint: entry.entrypoint.clone(),
-                installable,
+                installable: installable && unavailable_reason != Some("metal_unavailable"),
                 installed: status.installed,
                 disk_bytes: status.disk_bytes,
                 venv_path: status.venv_path,
@@ -86,6 +105,15 @@ impl AppRuntime {
         mut on_progress: impl FnMut(InstallProgress) + Send,
         mut emit: impl FnMut(EngineInstallProgressEvent) + Send,
     ) -> Result<EngineInstallStatus, String> {
+        if self.apple_mps() {
+            // Reject unavailable devices before starting a large dependency download.
+            self.gpu_monitor
+                .unified_memory_ready()
+                .map_err(|error| error.to_string())?;
+            self.catalog
+                .check_memory_requirement(&engine_id)
+                .map_err(|error| error.to_string())?;
+        }
         let (handle, cancel) = self.operations.start(
             OperationKind::Install,
             &engine_id,

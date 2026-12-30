@@ -1,7 +1,7 @@
 use crate::supervisor::{is_link, SharedMediaTools};
 use fs2::FileExt;
 use hinomo_core::domain::{ClipRange, Stage, SubtitleOutputOptions};
-use hinomo_media::{MediaError, MediaTools, NvencCodec};
+use hinomo_media::{MediaError, MediaTools, VideoCodec};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -300,7 +300,7 @@ pub struct KukkiriCheckpoint {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct OutputContract {
-    pub final_codec: NvencCodec,
+    pub final_codec: VideoCodec,
     pub stage_order: Vec<Stage>,
     pub expected_stage_count: usize,
     pub completed_stage_count: usize,
@@ -313,7 +313,7 @@ pub struct OutputContract {
 impl Default for OutputContract {
     fn default() -> Self {
         Self {
-            final_codec: NvencCodec::Hevc,
+            final_codec: VideoCodec::Hevc,
             stage_order: vec![Stage::MosaicRestoration],
             expected_stage_count: 1,
             completed_stage_count: 0,

@@ -1,4 +1,4 @@
-"""watermark-diffueraser Engine: DiffuEraser/BrushNet chunked video inpainting (IPC v1)."""
+"""Video DiffuEraser on Apple MPS and legacy frame-wise Diffusers (IPC v1)."""
 
 import sys
 from pathlib import Path
@@ -12,7 +12,8 @@ import time  # noqa: E402
 from fractions import Fraction  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
-DEVICES = ("auto", "cuda", "cpu")
+APPLE = os.environ.get("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+DEVICES = ("auto", "mps") if APPLE else ("auto", "cuda", "cpu")
 DEFAULT_CROP_PADDING = 64
 DEFAULT_CHUNK_FRAMES = 16
 DEFAULT_MAX_IMG_SIZE = 960
@@ -62,18 +63,22 @@ def parse_request(spec):
         _invalid("source media does not exist")
     if output.suffix.lower() not in CODECS:
         _invalid("output extension must be .mkv or .mp4")
+    if APPLE and output.suffix.lower() != ".mkv":
+        _invalid("Apple MPS requires a lossless MKV checkpoint")
     if output.exists():
         _invalid("output path already exists")
 
-    padding = params.get("crop_padding", DEFAULT_CROP_PADDING)
+    video_mode = APPLE and (bool(os.environ.get("HINOMO_MANAGED_DIFFUERASER_DIR"))
+                            or os.environ.get("HINOMO_DIFFUSERS_COMPAT") != "1")
+    padding = params.get("crop_padding", 0 if video_mode else DEFAULT_CROP_PADDING)
     if type(padding) is not int or padding < 0:
         _invalid("params.crop_padding must be a non-negative integer")
 
-    chunk_frames = params.get("chunk_frames", DEFAULT_CHUNK_FRAMES)
+    chunk_frames = params.get("chunk_frames", 22 if video_mode else DEFAULT_CHUNK_FRAMES)
     if type(chunk_frames) is not int or not (MIN_CHUNK_FRAMES <= chunk_frames <= MAX_CHUNK_FRAMES):
         _invalid(f"params.chunk_frames must be an integer between {MIN_CHUNK_FRAMES} and {MAX_CHUNK_FRAMES}")
 
-    max_img_size = params.get("max_img_size", DEFAULT_MAX_IMG_SIZE)
+    max_img_size = params.get("max_img_size", 512 if video_mode else DEFAULT_MAX_IMG_SIZE)
     if type(max_img_size) is not int or not (MIN_IMG_SIZE <= max_img_size <= MAX_IMG_SIZE):
         _invalid(f"params.max_img_size must be an integer between {MIN_IMG_SIZE} and {MAX_IMG_SIZE}")
 
@@ -85,7 +90,7 @@ def parse_request(spec):
 
     device = params.get("device", "auto")
     if type(device) is not str or device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto or mps" if APPLE else "params.device must be auto, cuda or cpu")
 
     model_path = params.get("model_path")
     if model_path is not None:
@@ -97,7 +102,14 @@ def parse_request(spec):
     if type(dry_run) is not bool:
         _invalid("params.dry_run_inpaint must be a boolean")
 
+    allow_download = params.get("allow_download", True)
+    private_mode = spec.get("private_mode", False)
+    if APPLE and (type(allow_download) is not bool or type(private_mode) is not bool):
+        _invalid("allow_download and private_mode must be booleans")
     return {
+        "video_mode": video_mode,
+        "allow_download": allow_download,
+        "private_mode": private_mode,
         "source": source,
         "output": output,
         "regions": _parse_regions(params.get("mask_regions")),
@@ -114,6 +126,9 @@ def parse_request(spec):
 
 def is_out_of_memory(error):
     torch = sys.modules.get("torch")
+    if APPLE:
+        return (isinstance(error, (MemoryError, getattr(torch, "OutOfMemoryError", MemoryError)))
+                or "mps backend out of memory" in str(error).lower())
     oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
     return isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
 
@@ -132,6 +147,8 @@ def resolve_default_model_dir():
     override = os.environ.get("HINOMO_DATA_DIR")
     if override:
         base = Path(override)
+    elif APPLE:
+        base = Path.home() / "Library" / "Application Support" / "io.hinomo.studio"
     elif os.name == "nt" and os.environ.get("LOCALAPPDATA"):
         base = Path(os.environ["LOCALAPPDATA"]) / "HinomoStudio"
     else:
@@ -219,7 +236,7 @@ def validate_model_folder(model_dir):
             raise EngineFailure("MODEL_MISSING", "expected a weights-only model directory")
 
 
-def build_diffueraser_chunk_inpainter(request, cv2, numpy):
+def load_default_pipeline(request):
     try:
         import torch
     except ImportError as error:
@@ -242,7 +259,6 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
         raise EngineFailure("MODEL_MISSING", "DiffuEraser / BrushNet model weights directory not found")
 
     try:
-        from PIL import Image
         from diffusers import DiffusionPipeline
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", f"diffusers pipeline unavailable: {error.name}") from error
@@ -262,6 +278,20 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
             "MODEL_MISSING", f"DiffuEraser weights could not be loaded: {type(error).__name__}"
         ) from error
 
+    return torch, pipe
+
+
+def build_diffueraser_chunk_inpainter(request, cv2, numpy):
+    if APPLE:
+        from apple_diffueraser import load_pipeline
+        model_dir = request["model_path"] or resolve_default_model_dir()
+        torch, pipe = load_pipeline(model_dir, request["device"], EngineFailure, is_out_of_memory)
+    else:
+        torch, pipe = load_default_pipeline(request)
+    try:
+        from PIL import Image
+    except ImportError as error:
+        raise EngineFailure("UNSUPPORTED", "Pillow is unavailable") from error
     max_img_size = request["max_img_size"]
     num_steps = request["num_inference_steps"]
 
@@ -276,8 +306,8 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
                     mask = numpy.zeros((ch, cw), numpy.uint8)
                     mask[top - o_top : bottom - o_top, left - o_left : right - o_left] = 255
                     long_side = max(ch, cw)
-                    if long_side > max_img_size:
-                        ratio = max_img_size / float(long_side)
+                    if long_side > max_img_size or (APPLE and (cw % 8 or ch % 8)):
+                        ratio = min(1.0, max_img_size / float(long_side))
                         sw = max(8, (int(round(cw * ratio)) // 8) * 8)
                         sh = max(8, (int(round(ch * ratio)) // 8) * 8)
                         in_img = Image.fromarray(cv2.resize(crop, (sw, sh), interpolation=cv2.INTER_AREA))
@@ -290,6 +320,8 @@ def build_diffueraser_chunk_inpainter(request, cv2, numpy):
                         image=in_img,
                         mask_image=in_mask,
                         num_inference_steps=num_steps,
+                        # Without explicit dimensions Diffusers uses its default square canvas.
+                        **({"width": in_img.width, "height": in_img.height} if APPLE else {}),
                     ).images[0]
                     filled = numpy.asarray(result.resize((cw, ch)))
                     alpha = feather_alpha(mask, padding, cv2, numpy)
@@ -413,6 +445,26 @@ def encode_frames(session, request, modules, inpainter_factory):
 
 
 def run(session, request):
+    if request["video_mode"] and not request["dry_run"]:
+        import seedvr2_runner as sdk
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "macos-arm64"))
+        import video
+
+        finished = False
+        try:
+            finished = video.run(session, request)
+        except sdk.EngineFailure as failure:
+            raise EngineFailure(failure.code, str(failure)) from failure
+        finally:
+            if not finished:
+                request["output"].unlink(missing_ok=True)
+        if finished:
+            session.result(request["output"])
+        else:
+            session.emit("cancelled")
+        return 0
+
     modules = load_modules()
     _, cv2, numpy = modules
     if request["dry_run"]:
@@ -420,6 +472,9 @@ def run(session, request):
             cv2, numpy, request["max_img_size"], request["num_inference_steps"]
         )
     else:
+        if APPLE:
+            session.emit("warning", message="Experimental per-frame Diffusers inpainting. "
+                         "This mode does not run the original DiffuEraser video model.")
         factory = lambda: build_diffueraser_chunk_inpainter(request, cv2, numpy)
     finished = False
     try:
@@ -449,9 +504,13 @@ def main():
     except Exception as error:
         if is_out_of_memory(error):
             torch = sys.modules.get("torch")
-            if torch is not None and torch.cuda.is_available():
+            if APPLE and torch is not None and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+            elif not APPLE and torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
             session.error("OOM", "out of memory during DiffuEraser inpainting")
+        elif APPLE and isinstance(error, NotImplementedError):
+            session.error("UNSUPPORTED", "An inpainting operation is unavailable on Apple MPS")
         elif type(error).__module__.startswith("av") and type(error).__name__ == "InvalidDataError":
             session.error("INVALID_INPUT", "source media is corrupt")
         else:

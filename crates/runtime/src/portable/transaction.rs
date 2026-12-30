@@ -1,5 +1,7 @@
 use super::*;
-use std::{process::Child, thread, time::Instant};
+#[cfg(windows)]
+use std::process::Child;
+use std::{thread, time::Instant};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -133,6 +135,9 @@ impl Transaction {
         Ok(Some(tx))
     }
     pub fn begin(root: &Path, home: &Path, tag: &str, old: Vec<Entry>) -> Result<Self> {
+        if !root.is_dir() {
+            return Err(Permission);
+        }
         if inspect(&root.join(MARKER)).map_err(|_| Recovery)?.is_some() {
             return Err(Recovery);
         }
@@ -285,6 +290,7 @@ impl Transaction {
         Ok(())
     }
 
+    #[cfg(windows)]
     fn backup(&self) -> Result<()> {
         let backup = self.dir().join("backup");
         for e in &self.old {
@@ -307,6 +313,7 @@ impl Transaction {
         order
     }
 
+    #[cfg(windows)]
     fn install(&mut self) -> Result<()> {
         for path in self.install_order() {
             let old = self.old.iter().find(|f| f.path == path);
@@ -352,6 +359,7 @@ impl Transaction {
         ownership(&self.root, &self.old, &[])
     }
 
+    #[cfg(windows)]
     fn test_launch(
         &mut self,
         launch: &mut impl FnMut(bool) -> io::Result<Child>,
@@ -381,6 +389,7 @@ impl Transaction {
         }
     }
 
+    #[cfg(windows)]
     pub fn apply(
         &mut self,
         new: Vec<Entry>,

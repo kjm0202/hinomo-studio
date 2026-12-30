@@ -18,6 +18,22 @@
 
 The portable ZIP includes both guides and the license files. Screenshots and source links are available in the GitHub repository.
 
+## Apple Silicon preview
+
+The arm64 preview for macOS 15 or later lists 12 engines. On an M4 Pro with 24 GiB of unified memory, we installed [nine engines](docs/MACOS-MODELS.md) in the app and exported video or Japanese subtitles using pre-verified weights. These were kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, Kotoba-Whisper v2.0 and WhisperX large-v3. One-second tests covered up to five frames with SeedVR2 and 20 with FlashVSR+. ProPainterX requires a separate non-commercial opt-in.
+
+For subtitles, choose Kotoba-Whisper for Japanese or WhisperX large-v3 for multilingual speech. WhisperX accepts a language code or `auto`. [Subtitle settings](docs/MACOS.md#자막-생성-및-번역) support local and remote translation profiles, a term dictionary, translated SRT, bilingual `.dual.srt` and a selectable MP4 track. Private jobs require one-time approval for remote translation.
+
+Three more engines are experimental. Review their [terms](THIRD-PARTY-NOTICES-macOS.md) before installing.
+
+- **[SeedVR2 7B FP16](docs/MACOS-SEEDVR2.md)** is available on Macs with at least 32 GiB of unified memory. It uses about 17 GB of model files and upscales one frame at a time at 2×. The 32 GiB threshold is experimental. Inference with 7B weights remains unverified.
+- **kukkiri kiyo-ltx-v1.2** requires at least 36 GiB of unified memory and about 16.5 GB for model files. It runs in a single pass. The 24 GiB Mac blocked installation before download. Inference on eligible hardware remains unverified.
+- **[DiffuEraser](docs/MACOS-DIFFUERASER.md)** uses the official video models to fill manually marked areas using nearby frames. Four short synthetic clips passed MPS inference and separate VideoToolbox export checks. In-app installation and queue export remain unverified. Model files take about 11.2 GB. The included ProPainter step requires acceptance of personal, non-commercial use terms.
+
+Video inference uses Apple MPS. MP4 export uses H.264 (default) or HEVC. The app shows each codec only after a successful VideoToolbox hardware encode test. Both codecs passed on the M4 Pro.
+
+For a local, ad hoc signed build, install the Xcode command line tools, stable Rust, Node.js with npm and Homebrew FFmpeg. Run `python3 scripts/build-macos.py` from the repository root. Open `target/release/bundle/macos/Hinomo Studio.app`, install kiyo-v4 in Engine Settings and preview 1–5 seconds before exporting. The first run downloads about 320 MB of model files. The DMG in `target/release/bundle/dmg` is for local use and has no Apple notarization. See the [Mac guide and test results](docs/MACOS.md). The screenshots and full feature list below describe the Windows version.
+
 ## Screenshots
 
 These screenshots show the actual frontend with simulated desktop responses. The displayed output frame was processed on an RTX 5070 Ti using `watermark-lama` and `upscale-tspan` (2x) to go from 640×360 to 1280×720.
@@ -242,7 +258,7 @@ Hinomo Studio/
 | `scripts/` | Windows packaging, path and account checks, file allowlist and archive verification. |
 | `tests/` | Shared synthetic fixtures and a mock engine. Crate-specific integration tests live beside their crates. |
 
-## Supported Engines & Hardware Presets
+## Windows Engines & Hardware Presets
 
 The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provided NVIDIA RTX Video SDK (BYOB) and one planned engine. Engine Settings hides the planned entry by default.
 
@@ -273,7 +289,7 @@ Open **Pipeline → Upscaling → Output resolution** for TSPAN, FlashVSR+ or Se
 - **SeedVR2 3B and 7B** — One-click setup installs the pinned source (Apache-2.0) under `<data_dir>/sources/seedvr2/<commit>/` and verifies the SHA-256 of the weights before saving them to `<data_dir>/models/upscale-seedvr2-3b/` or `<data_dir>/models/upscale-seedvr2-7b/`.
 - **ProPainterX** — After you accept the non-commercial terms (S-Lab License 1.0), setup installs the pinned source under `<data_dir>/sources/propainterx/<commit>/` and verifies the SHA-256 of each of the three weight files before saving them to `<data_dir>/models/watermark-propainterx/`.
 - **Installation paths** — For both engines, use the setup dialog or Engine Settings to change the suggested paths or link existing folders. The source overrides `HINOMO_SEEDVR2_DIR` and `HINOMO_PROPAINTERX_DIR` take precedence over saved UI paths.
-- **DiffuEraser (experimental)** — Supply a compatible Diffusers model folder with `model_index.json` and safetensors weights. Place it at `<data_dir>/models/watermark-diffueraser/` or select it in the GUI.
+- **DiffuEraser (experimental)** — The Windows adapter processes individual frames. Supply a compatible Diffusers model folder with `model_index.json` and safetensors weights. Place it at `<data_dir>/models/watermark-diffueraser/` or select it in the GUI.
 - **NVIDIA RTX Video SDK (BYOB, advanced option)** — Register your SDK only if you want to re-encode files with it. Real-time upscaling in players such as MPC-BE requires no SDK setup here.
 - **Hinomo Studio updates** — In Engine Settings, check for releases manually or enable automatic checks. When no jobs, previews, installs or power actions are active, select **Update now** to verify the Ed25519 signature and the SHA-256 hashes of the ZIP and its files. The helper backs up managed files, replaces them and checks that the new app starts. If startup fails, it rolls back after confirming the new process has exited. Private mode disables automatic checks and in-app replacement. Manual check results stay in memory. Do not install a release that fails verification.
 - **Upstream update alerts** — Engine Settings checks for new commits in kukkiri, SeedVR2, ProPainterX and FlashVSR+. Open the changelog link or keep the current verified version. Private mode blocks automatic checks and allows manual checks only.
@@ -334,9 +350,9 @@ The script remaps build paths, scans for local paths and account names, checks t
 
 ## Verification Scope & Platform Support
 
-The automated suite covers 49 Node tests (`npm test`), 32 Python SDK tests (`test_*.py`) and 318 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 295 Rust tests without a GPU. The optional `verify-portable-zip` job checks the release archive. The optional `verify-real-gpu` job runs 22 NVENC tests and one LaMa CUDA end-to-end test.
+The automated suite covers the frontend (`npm test`), Python SDK (`test_*.py`) and Rust workspace. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` checks Windows and `verify-macos` checks the arm64 build and packaging. Both defer hardware-dependent jobs. The optional `verify-portable-zip` job checks the release archive. The optional `verify-real-gpu` job runs 22 NVENC tests and one LaMa CUDA end-to-end test. [Mac hardware tests](docs/MACOS.md) exercise MPS and VideoToolbox on a physical device.
 
-The runtime notice check compares all 215 external Windows Rust crates with the license inventory. See the release notes for measured results and the limits of the verification.
+The runtime notice check compares 215 external Windows crates and [216 macOS crates](THIRD-PARTY-NOTICES-macOS.md) with their respective inventories.
 
 [Release notes](docs/RELEASE-NOTES-v1.3.0.md) · [Verification checklist](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA guide](docs/LINUX-CUDA-COMPAT.md)
 

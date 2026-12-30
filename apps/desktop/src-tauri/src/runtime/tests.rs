@@ -1,9 +1,11 @@
 use super::dto::{resolve_data_dir_with, resolve_engines_dir_with};
 use super::power::{queue_blocks_power, PowerState};
+#[cfg(windows)]
+use super::JobProgressEvent;
 use super::{
-    AppRuntime, ClipRangeInput, DisabledTranslationTransport, JobProgressEvent, JobSummary,
-    PreviewSampleInput, SaveTermDictionaryInput, SaveTranslationProfileInput,
-    SchedulePowerActionInput, SubmitJobInput, SubtitleJobInput, VideoStageInput,
+    AppRuntime, ClipRangeInput, DisabledTranslationTransport, JobSummary, PreviewSampleInput,
+    SaveTermDictionaryInput, SaveTranslationProfileInput, SchedulePowerActionInput, SubmitJobInput,
+    SubtitleJobInput, VideoStageInput,
 };
 use crate::operations::OperationState;
 use async_trait::async_trait;
@@ -114,6 +116,64 @@ fn test_engines_dir() -> PathBuf {
         .join("../../../engines")
         .canonicalize()
         .unwrap()
+}
+
+#[test]
+fn app_bundle_never_falls_back_to_a_launch_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let contents = root.path().join("한글 App.app/Contents");
+    let exe = contents.join("MacOS/hinomo-desktop");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(contents.join("MacOS/portable.txt"), "").unwrap();
+    assert_eq!(
+        resolve_data_dir_with(None, Some(&exe), || root.path().join("outside")),
+        root.path().join("outside")
+    );
+    let cwd = test_engines_dir().parent().unwrap().to_owned();
+    assert_eq!(
+        resolve_engines_dir_with(Some(cwd), Some(exe)),
+        contents.join("Resources/engines")
+    );
+}
+
+#[tokio::test]
+async fn missing_metal_prevents_package_download_and_marks_the_catalog() {
+    use hinomo_runtime::catalog::ComputeBackend;
+    struct NoMetal;
+    #[async_trait]
+    impl GpuMonitor for NoMetal {
+        fn backend(&self) -> ComputeBackend {
+            ComputeBackend::AppleMps
+        }
+        fn unified_memory_ready(&self) -> Result<bool, RecoveryError> {
+            Err(RecoveryError::MetalUnavailable)
+        }
+        async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+            panic!("unexpected VRAM check")
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let app = AppRuntime::new(
+        root.path().join("data"),
+        test_engines_dir(),
+        Arc::new(NoMetal),
+        Arc::new(StubUv),
+        MediaTools::default(),
+        None,
+    )
+    .unwrap();
+    let catalog = app.list_engines().unwrap();
+    assert_eq!(catalog.len(), 12);
+    assert!(catalog.iter().all(
+        |engine| engine.unavailable_reason == Some("metal_unavailable") && !engine.installable
+    ));
+    let result = app
+        .install_engine(catalog[0].id.clone(), true, |_| {
+            panic!("unexpected download")
+        })
+        .await;
+    assert!(result.unwrap_err().contains("Metal"));
+    assert!(app.list_active_operations().is_empty());
 }
 
 #[tokio::test]
@@ -538,11 +598,7 @@ async fn portable_engine_uses_same_tspan_weights_as_app() {
     fs::create_dir_all(&models).unwrap();
     let weights = models.join("tspan_2x.pth");
     fs::write(&weights, [0; 1024]).unwrap();
-    let status = hinomo_runtime::installer::engine_weights_status(
-        &runtime.data_dir,
-        &runtime.engines_dir,
-        UPSCALE_TSPAN_ENGINE_ID,
-    );
+    let status = runtime.installer.weights_status(UPSCALE_TSPAN_ENGINE_ID);
     assert_eq!(status.weights_path.as_deref(), Some(models.as_path()));
     assert_eq!(status.weights_bytes, 1024);
     command.args.splice(
@@ -680,10 +736,14 @@ fn private_startup_uses_managed_tools_despite_broken_path_ffprobe() {
         let root = PathBuf::from(root);
         let source = root.join("source.mp4");
         assert!(matches!(
-            MediaTools::default().probe(&source),
+            MediaTools::new("ffmpeg", "ffprobe").probe(&source),
             Err(hinomo_media::MediaError::MissingVideo)
         ));
-        let (tools, origin) = MediaTools::discover(None, Some(&root.join("data"))).unwrap();
+        // Search only the broken fixture PATH, without Finder's valid Homebrew fallback.
+        let path = env::var_os("PATH").unwrap();
+        let (tools, origin, _) =
+            MediaTools::discover_in(env::split_paths(&path), None, Some(&root.join("data")))
+                .unwrap();
         assert_eq!(origin, hinomo_media::MediaToolsSource::Managed);
         let runtime = test_runtime(&root);
         let sessions = runtime.list_recoverable_private_sessions().unwrap();
@@ -730,7 +790,7 @@ fn private_startup_preserves_video_when_path_probes_disagree() {
         assert_eq!(origin, hinomo_media::MediaToolsSource::SystemPath);
         assert_eq!(tools.bin_dir(), Some(root.join("pair").as_path()));
         let source = root.join("source.mp4");
-        assert!(MediaTools::default().probe(&source).is_ok());
+        assert!(MediaTools::new("ffmpeg", "ffprobe").probe(&source).is_ok());
         assert!(matches!(
             tools.probe(&source),
             Err(hinomo_media::MediaError::MissingVideo)
@@ -865,6 +925,7 @@ fn run_recovery_child(root: &Path, key: &str, test: &str, path: &std::ffi::OsStr
         .args(["--exact", &format!("runtime::tests::{test}")])
         .env(key, root)
         .env("PATH", path)
+        .env_remove("HINOMO_FFMPEG_DIR")
         .output()
         .unwrap();
     assert!(
@@ -1609,6 +1670,95 @@ async fn power_guard_and_countdown_events() {
 }
 
 #[test]
+fn apple_kukkiri_honors_download_opt_out_in_preview_and_jobs() {
+    use hinomo_runtime::catalog::{ComputeBackend, EngineCatalog};
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = test_runtime(dir.path());
+    for id in [
+        MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID,
+        MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+    ] {
+        runtime.engine_command_overrides.insert(
+            id.into(),
+            EngineCommand {
+                env: Default::default(),
+                program: "python".into(),
+                args: vec![],
+            },
+        );
+        for backend in [ComputeBackend::Cuda, ComputeBackend::AppleMps] {
+            runtime.catalog = EngineCatalog::for_backend(backend).unwrap();
+            for requested in [None, Some(true), Some(false)] {
+                let mut stage = serde_json::json!({"stage":"mosaic_restoration","engine_id":id});
+                if let Some(allowed) = requested {
+                    stage["allow_download"] = allowed.into();
+                }
+                let input: SubmitJobInput = serde_json::from_value(serde_json::json!({
+                    "source_path":"input.mp4","output_directory":"out","stages":[stage]
+                }))
+                .unwrap();
+                let (_, preview) = runtime.video_specs(input.stages.clone(), None).unwrap();
+                let (_, job) = runtime.build_stage_specs(&input).unwrap();
+                assert_eq!(preview[0].params, job[0].params);
+                let expected = (backend == ComputeBackend::AppleMps && requested == Some(false))
+                    .then_some(serde_json::Value::Bool(false));
+                assert_eq!(
+                    job[0].params.get("allow_download"),
+                    expected.as_ref(),
+                    "{id}"
+                );
+            }
+        }
+        for invalid in [serde_json::Value::Null, serde_json::json!("false")] {
+            assert!(
+                serde_json::from_value::<VideoStageInput>(serde_json::json!({
+                    "stage":"mosaic_restoration","engine_id":id,"allow_download":invalid
+                }))
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn propainter_new_requests_force_fp32_only_on_mps() {
+    use hinomo_runtime::catalog::{ComputeBackend, EngineCatalog};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = test_runtime(dir.path());
+    runtime.engine_command_overrides.insert(
+        WATERMARK_PROPAINTERX_ENGINE_ID.into(),
+        EngineCommand {
+            env: Default::default(),
+            program: "python".into(),
+            args: vec![],
+        },
+    );
+    for backend in [ComputeBackend::Cuda, ComputeBackend::AppleMps] {
+        runtime.catalog = EngineCatalog::for_backend(backend).unwrap();
+        for requested in [None, Some(true), Some(false)] {
+            let mut stage = serde_json::json!({
+                "stage": "watermark_removal", "engine_id": WATERMARK_PROPAINTERX_ENGINE_ID,
+                "mask_regions": [[0.1, 0.1, 0.2, 0.2]]
+            });
+            if let Some(fp16) = requested {
+                stage["fp16"] = fp16.into();
+            }
+            let input: SubmitJobInput = serde_json::from_value(serde_json::json!({
+                "source_path": "input.mp4", "output_directory": "out", "stages": [stage]
+            }))
+            .unwrap();
+            let (_, stages) = runtime.build_stage_specs(&input).unwrap();
+            let expected = match backend {
+                ComputeBackend::Cuda => requested.unwrap_or(true),
+                ComputeBackend::AppleMps => false,
+            };
+            assert_eq!(stages[0].params["fp16"], expected);
+        }
+    }
+}
+
+#[test]
 fn propainter_auto_requires_targets_or_manual_mask() {
     let dir = tempfile::tempdir().unwrap();
     let mut runtime = test_runtime(dir.path());
@@ -1892,6 +2042,7 @@ async fn preview_and_supervisor_use_updated_tools_without_path() {
         .env(CHILD, root.path())
         .env("PATH", root.path())
         .env("HINOMO_TEST_FFMPEG", tools.ffmpeg_path())
+        .env("HINOMO_FFMPEG_DIR", root.path())
         .env("HINOMO_TEST_FFPROBE", tools.ffprobe_path())
         .output()
         .unwrap();
@@ -2100,6 +2251,10 @@ async fn detect_hardware_tier_returns_presets_and_safe_fallback() {
     .unwrap();
     let detected = runtime.detect_hardware_tier().await;
     let resources = runtime.get_system_resources().await;
+    assert!(serde_json::to_value(&resources)
+        .unwrap()
+        .get("mac_hardware")
+        .is_none());
     assert_eq!(resources.total_vram_mb, 16384);
     assert_eq!(resources.tier, HardwareTier::Gb16);
     assert!(resources.total_ram_gb > 0);
@@ -2201,6 +2356,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        allow_download: true,
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {
@@ -2258,6 +2414,17 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
     assert_eq!(terminal1.state, "completed", "{terminal1:?}");
     assert_eq!(terminal1.completed_stages, submitted1.stage_order);
     assert!(!terminal1.resumable);
+    let mut verified = 0;
+    for event in events1.iter().filter(|event| event.state == "running") {
+        if event.phase == "checkpoint_saved" {
+            verified += 1;
+        }
+        if event.phase == "final_encode" {
+            assert_eq!(verified, submitted1.stage_order.len());
+        }
+        assert_eq!(event.completed_stages, submitted1.stage_order[..verified]);
+    }
+    assert_eq!(verified, submitted1.stage_order.len());
     let info1 = MediaTools::default()
         .probe(&terminal1.outputs[0].path)
         .unwrap();
@@ -2306,6 +2473,7 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        allow_download: true,
                         dry_run_restore: true,
                     },
                 ],
@@ -2333,6 +2501,10 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
         .expect("timed out waiting for custom order job")
     {
         if event.phase == "stage" && stage_ids.last() != Some(&event.stage_id) {
+            assert_eq!(
+                event.completed_stages,
+                submitted2.stage_order[..stage_ids.len()]
+            );
             stage_ids.push(event.stage_id.clone());
         }
         if event.state != "running" {
@@ -2350,14 +2522,19 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
 
 #[tokio::test]
 async fn resume_job_skips_completed_stage_one_and_drains_progress() {
-    verify_resume_checkpoint(CheckpointMode::LosslessFfv1, "ffv1").await;
+    verify_resume_checkpoint(CheckpointMode::LosslessFfv1, "ffv1", true).await;
+    verify_resume_checkpoint(CheckpointMode::LosslessFfv1, "ffv1", false).await;
 }
 #[tokio::test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "this test requires an NVENC HEVC constant-QP checkpoint"
+)]
 async fn resume_reuses_nvenc_checkpoint() {
-    verify_resume_checkpoint(CheckpointMode::NearLosslessNvenc, "hevc").await;
+    verify_resume_checkpoint(CheckpointMode::NearLosslessNvenc, "hevc", false).await;
 }
 
-async fn verify_resume_checkpoint(checkpoint_mode: CheckpointMode, codec: &str) {
+async fn verify_resume_checkpoint(checkpoint_mode: CheckpointMode, codec: &str, corrupt: bool) {
     if !lama_deps_available() {
         return;
     }
@@ -2487,6 +2664,7 @@ runpy.run_path({target:?}, run_name="__main__")
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        allow_download: true,
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {
@@ -2540,6 +2718,13 @@ runpy.run_path({target:?}, run_name="__main__")
         vec![Stage::WatermarkRemoval]
     );
     assert!(first_terminal.resumable);
+    assert_eq!(
+        first_events
+            .iter()
+            .filter(|e| e.phase == "checkpoint_saved")
+            .count(),
+        1
+    );
     assert_eq!(fs::read_to_string(&stage1_log).unwrap().lines().count(), 1);
 
     let checkpoints = runtime.sqlite.checkpoints(&submitted.id).unwrap();
@@ -2566,6 +2751,10 @@ runpy.run_path({target:?}, run_name="__main__")
         vec![Stage::WatermarkRemoval]
     );
 
+    if corrupt {
+        // The saved file still exists but cannot be reused after media validation.
+        fs::write(&checkpoints[0].path, b"damaged checkpoint").unwrap();
+    }
     // Clear Stage 2 sentinel and resume via AppRuntime::resume_job.
     fs::remove_file(&stage2_flag).unwrap();
     let (tx2, mut rx2) = mpsc::unbounded_channel();
@@ -2595,18 +2784,32 @@ runpy.run_path({target:?}, run_name="__main__")
         resumed_events.len() - 1,
         "progress events must fully drain before terminal event: {resumed_events:?}"
     );
-    assert!(resumed_events
+    let reused = resumed_events
         .iter()
-        .any(|event| event.phase == "checkpoint_reused" && event.stage_id == "watermark-removal"));
+        .any(|event| event.phase == "checkpoint_reused" && event.stage_id == "watermark-removal");
+    assert_eq!(reused, !corrupt);
+    if corrupt {
+        let retry = resumed_events
+            .iter()
+            .find(|event| event.phase == "stage" && event.stage_id == "watermark-removal")
+            .unwrap();
+        assert!(retry.completed_stages.is_empty(), "{retry:?}");
+    }
+    assert!(resumed_summary.completed_stages.is_empty());
 
+    let encoding = resumed_events
+        .iter()
+        .find(|e| e.phase == "final_encode")
+        .unwrap();
+    assert_eq!(encoding.completed_stages, submitted.stage_order);
     let terminal = &resumed_events[terminal_idx];
     assert_eq!(terminal.state, "completed");
     assert!(!terminal.resumable);
     assert_eq!(terminal.outputs.len(), 1);
     assert_eq!(
         fs::read_to_string(&stage1_log).unwrap().lines().count(),
-        1,
-        "Stage 1 must NOT be re-executed when resuming from checkpoint"
+        if corrupt { 2 } else { 1 },
+        "Only a damaged checkpoint should trigger a new first stage"
     );
 
     let info = MediaTools::default()
@@ -2729,6 +2932,7 @@ runpy.run_path({target:?}, run_name="__main__")
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        allow_download: true,
                         dry_run_restore: true,
                     },
                 ],
@@ -3054,6 +3258,7 @@ runpy.run_path({target:?}, run_name="__main__")
                             staged_passes: None,
                             min_free_vram_mb: None,
                             skip_check: false,
+                            allow_download: true,
                             dry_run_restore: true,
                         },
                     ],
@@ -3172,6 +3377,7 @@ async fn minor_4_list_jobs_preserves_deterministic_newest_first_order() {
                             staged_passes: None,
                             min_free_vram_mb: None,
                             skip_check: false,
+                            allow_download: true,
                             dry_run_restore: true,
                         }],
                         hardware_tier: Some(HardwareTier::Gb16),
@@ -4107,6 +4313,7 @@ async fn m3b_major1_app_runtime_resume_rejects_video_plus_subtitle_job_and_prese
                         staged_passes: None,
                         min_free_vram_mb: None,
                         skip_check: false,
+                        allow_download: true,
                         dry_run_restore: false,
                     },
                 ],
@@ -4298,6 +4505,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
                 staged_passes: Some(3),
                 min_free_vram_mb: Some(7680),
                 skip_check: true,
+                allow_download: true,
                 dry_run_restore: true,
             },
             VideoStageInput::Upscaling {
@@ -4408,6 +4616,7 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
         legacy_mosaic,
         VideoStageInput::MosaicRestoration {
             skip_check: false,
+            allow_download: true,
             ..
         }
     ));
@@ -4492,6 +4701,7 @@ async fn m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2() {
                         staged_passes: Some(3),
                         min_free_vram_mb: Some(7680),
                         skip_check: true,
+                        allow_download: true,
                         dry_run_restore: true,
                     },
                     VideoStageInput::Upscaling {
@@ -4567,3 +4777,5 @@ fn update_reservation_excludes_work_and_power() {
     drop(update);
     assert!(runtime.reserve_job_start().is_ok());
 }
+
+mod apple_subtitles;

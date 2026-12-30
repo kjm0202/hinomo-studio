@@ -18,6 +18,22 @@
 
 무설치 ZIP에는 영문·한국어 안내서와 라이선스 문서가 포함되어 있습니다. 스크린샷과 소스 코드 링크는 GitHub 저장소에서 확인하실 수 있습니다.
 
+## Apple Silicon 실험판
+
+Apple Silicon Mac(macOS 15 이상)의 엔진 목록에는 12개가 표시됩니다. M4 Pro 24GiB에서 [기존 9개 엔진](docs/MACOS-MODELS.md)을 앱에서 설치하고 미리 검증한 가중치로 영상이나 일본어 자막을 내보냈습니다. 대상은 kukkiri kiyo-v4, Lada BasicVSR++, LaMa, ProPainterX, TSPAN, SeedVR2 3B, FlashVSR+ Turbo, Kotoba-Whisper v2.0과 WhisperX large-v3입니다. 1초짜리 영상에서 SeedVR2는 최대 5프레임, FlashVSR+는 최대 20프레임을 검사했습니다. ProPainterX는 비상업용 조건에 별도 동의해야 합니다.
+
+[자막 생성 및 번역](docs/MACOS.md#자막-생성-및-번역)에서 일본어는 Kotoba-Whisper, 다국어는 WhisperX large-v3를 선택하세요. WhisperX는 원본 언어를 자동으로 감지하거나 언어 코드로 지정할 수 있습니다. 로컬·원격 번역 프로필과 용어 사전을 사용해 번역 SRT, 이중 자막(`.dual.srt`), MP4의 선택형 자막 트랙을 만들 수 있습니다. 비공개 모드의 원격 번역에는 작업별 승인이 필요합니다.
+
+다음 세 엔진은 실험 단계입니다. 설치 전에 [엔진별 이용 조건](THIRD-PARTY-NOTICES-macOS.md)을 확인하세요.
+
+- **[SeedVR2 7B FP16](docs/MACOS-SEEDVR2.md)**은 통합 메모리 32GiB 이상에서 선택할 수 있습니다. 모델 파일은 약 17GB이고 한 프레임씩 2배 확대합니다. 32GiB는 실험 옵션의 활성화 기준입니다. 실제 7B 추론은 아직 검증하지 않았습니다.
+- **kukkiri kiyo-ltx-v1.2**는 통합 메모리 36GiB 이상과 모델 저장 공간 약 16.5GB가 필요하며 단일 패스로 처리합니다. 24GiB Mac에서는 다운로드 전에 설치가 차단됐습니다. 조건을 충족한 기기에서의 추론은 아직 검증하지 않았습니다.
+- **[DiffuEraser](docs/MACOS-DIFFUERASER.md)**는 공식 영상 모델로 주변 프레임을 참고해 직접 표시한 영역을 채웁니다. 짧은 합성 영상 4종에서 MPS 추론과 VideoToolbox 내보내기를 각각 확인했습니다. 앱 내 설치와 대기열 내보내기는 아직 검증하지 않았습니다. 모델 파일은 약 11.2GB이며 ProPainter의 개인 비상업용 조건에 동의해야 합니다.
+
+영상 추론은 MPS를 사용하고, MP4는 VideoToolbox 하드웨어로만 인코딩합니다. H.264(기본값)와 HEVC 중 해당 Mac에서 실제 인코딩 검사를 통과한 항목만 표시합니다. 검증한 M4 Pro에서는 둘 다 통과했습니다. 앱과 DMG는 로컬용으로 서명하고 Apple 공증은 포함하지 않습니다.
+
+저장소 루트에서 `python3 scripts/build-macos.py`로 빌드하세요. [Mac 설치·검증 안내](docs/MACOS.md)에 준비물과 출력 위치를 정리했습니다. 아래 스크린샷과 전체 기능 목록은 Windows 버전 기준입니다.
+
 ## 스크린샷
 
 실제 프론트엔드에 모의 데스크톱 응답을 연결하고, RTX 5070 Ti에서 `watermark-lama`와 `upscale-tspan`(2x)으로 실제 처리한 640×360 → 1280×720 결과 프레임을 표시했습니다.
@@ -242,7 +258,7 @@ Hinomo Studio/
 | `scripts/` | Windows 패키징, 경로·계정명 검사, 파일 허용 목록 및 압축 해제 검증을 담당합니다. |
 | `tests/` | 공용 합성 시험 자료와 모의 엔진이 있습니다. 크레이트별 통합 테스트는 각 크레이트의 tests 폴더에 있습니다. |
 
-## 지원 엔진 및 하드웨어 프리셋
+## Windows 지원 엔진 및 하드웨어 프리셋
 
 [카탈로그](catalog/engines.toml)에는 실행 어댑터 11개, 사용자가 직접 준비하는 NVIDIA RTX Video SDK(BYOB), 계획 항목 1개가 포함되어 있습니다. 엔진 설정에서는 기본적으로 계획 항목을 숨깁니다.
 
@@ -273,7 +289,7 @@ TSPAN, FlashVSR+, SeedVR2 3B·7B에서 **처리 단계 → 해상도 향상 → 
 - **SeedVR2 3B·7B** — 원클릭 설치 시 고정 커밋의 소스(Apache-2.0)를 `<data_dir>/sources/seedvr2/<commit>/`에 설치하고 SHA-256을 검증한 가중치를 `<data_dir>/models/upscale-seedvr2-3b/` 또는 `<data_dir>/models/upscale-seedvr2-7b/`에 저장합니다.
 - **ProPainterX** — 비상업용 조건(S-Lab License 1.0)에 동의하면 고정 커밋의 소스를 `<data_dir>/sources/propainterx/<commit>/`에 설치하고 가중치 3종의 SHA-256을 검증해 `<data_dir>/models/watermark-propainterx/`에 저장합니다.
 - **설치 위치** — 두 엔진 모두 설치 창이나 엔진 설정에서 기본 추천 경로를 변경하거나 기존 폴더를 연결할 수 있습니다. 소스 경로는 각각 `HINOMO_SEEDVR2_DIR`과 `HINOMO_PROPAINTERX_DIR` 환경변수가 UI에 저장한 경로보다 우선합니다.
-- **DiffuEraser (실험적)** — 호환 Diffusers 모델을 직접 준비해 주세요. `model_index.json`과 safetensors 가중치를 포함한 폴더를 `<data_dir>/models/watermark-diffueraser/`에 두거나 GUI에서 모델 폴더를 선택합니다.
+- **DiffuEraser (실험적)** — Windows 어댑터는 프레임을 한 장씩 처리합니다. 호환 Diffusers 모델을 직접 준비해 주세요. `model_index.json`과 safetensors 가중치를 포함한 폴더를 `<data_dir>/models/watermark-diffueraser/`에 두거나 GUI에서 모델 폴더를 선택합니다.
 - **NVIDIA RTX Video SDK (BYOB, 고급 옵션)** — MPC-BE 등에서 실시간 업스케일링으로 재생할 때는 필요 없습니다. 파일을 재인코딩할 때만 선택적으로 등록해 주세요.
 - **Hinomo Studio 업데이트** — 엔진 설정에서 직접 새 버전을 확인하거나 자동 확인을 켜세요. 작업·미리보기·설치가 끝나고 전원 예약이 없을 때 **지금 업데이트**를 누르면 앱이 Ed25519 서명과 ZIP·개별 파일의 SHA-256을 검증합니다. 도우미가 관리 파일을 백업하고 교체한 뒤 새 앱의 정상 기동을 확인합니다. 기동에 실패하면 새 프로세스의 종료를 확인한 뒤 자동으로 이전 버전을 복원합니다. 프라이빗 모드에서는 자동 조회와 앱 내 교체를 차단하고 수동 조회 결과를 메모리에만 보관합니다. 검증에 실패한 버전은 설치하지 마세요.
 - **업스트림 업데이트 알림** — 엔진 설정에서 kukkiri, SeedVR2, ProPainterX, FlashVSR+의 새 커밋을 확인하고 변경 내역 링크를 열거나 현재 검증 버전을 유지할 수 있습니다. 프라이빗 모드에서는 자동 조회를 차단하고 수동 조회만 허용합니다.
@@ -334,9 +350,9 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 
 ## 검증 범위 및 플랫폼 지원
 
-자동화 검사는 Node 49건(`npm test`), Python SDK 32건(`test_*.py`), Windows Rust 318건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 295건을 실행합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 22건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다.
+자동화 검사는 프런트엔드(`npm test`), Python SDK(`test_*.py`), Rust 워크스페이스를 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 Windows 검사를, `verify-macos`는 arm64 빌드와 패키지 검사를 수행합니다. 하드웨어 의존 테스트는 분리했습니다. `verify-portable-zip`은 배포 ZIP을 검사하고 `verify-real-gpu`는 NVENC 22건과 LaMa CUDA 종단 간 테스트 1건을 실행합니다. MPS와 VideoToolbox는 [실기 검사](docs/MACOS.md)로 검증합니다.
 
-런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개를 고지 목록과 대조합니다. 실제 검증 결과와 미확인 범위는 릴리스 노트에서 확인할 수 있습니다.
+런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개와 [macOS용 216개](THIRD-PARTY-NOTICES-macOS.md)를 각각 대조합니다.
 
 [릴리스 노트](docs/RELEASE-NOTES-v1.3.0.md) · [검증 체크리스트](docs/M6-RELEASE-CHECKLIST.md) · [Linux CUDA 가이드](docs/LINUX-CUDA-COMPAT.md)
 

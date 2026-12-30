@@ -1,4 +1,4 @@
-"""mosaic-kukkiri-kiyo-ltx-v12 Engine: LTX-2.5 hybrid mosaic restoration with 3-pass staged splitting (IPC v1)."""
+"""Kiyo LTX-2.5 restoration with CUDA staged or Apple MPS single-pass execution (IPC v1)."""
 
 import sys
 from pathlib import Path
@@ -29,6 +29,19 @@ DEFAULT_SENSITIVITY = "high"
 DEFAULT_STAGED_MODE = "auto"
 DEFAULT_STAGED_PASSES = 3
 DEFAULT_MIN_FREE_VRAM_MB = 7680
+MAC_LTX_MIN_GIB = 36  # kukkiri v0.19.9 cli.MAC_LTX_MIN_GB
+_APPLE_WEIGHTS = {
+    "detector.json": "ltx-v1/kiyo-ltx-v1-detector.json",
+    "detector.safetensors": "ltx-v1/kiyo-ltx-v1-detector.safetensors",
+    "restorer.safetensors": "ltx-v1/kiyo-ltx-v1-restorer.safetensors",
+    "detectors/detector-v2/detector.json": "detectors/detector-v2/kiyo-detector-v2-detector.json",
+    "detectors/detector-v2/detector.safetensors": "detectors/detector-v2/kiyo-detector-v2-detector.safetensors",
+    "shared/ltx-2.5-22b-distilled/ltx-transformer.safetensors":
+        "shared/ltx-2.5-22b-distilled/ltx-2.5-22b-distilled-transformer-int8.safetensors",
+    "shared/ltx-2.5-22b-distilled/ltx-vae.safetensors": "ltx-v1/kiyo-ltx-v1-vae.safetensors",
+    "shared/ltx-2.5-22b-distilled/ltx-prompt.safetensors": "ltx-v1/kiyo-ltx-v1-prompt.safetensors",
+    "ltx-v1.2-lora.safetensors": "ltx-v1.2/kiyo-ltx-v1.2-lora.safetensors",
+}
 HEARTBEAT_INTERVAL_SECONDS = 2.0
 DRY_RUN_FILTER_PARAMS = {
     "low": (5, 20.0, 20.0),
@@ -63,6 +76,7 @@ def _invalid(message):
 
 def parse_request(spec):
     params = spec["params"]
+    apple = os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps"
     source = Path(spec["source_media"])
     output = Path(spec["output_path"])
     if not source.is_file():
@@ -74,6 +88,8 @@ def parse_request(spec):
 
     resume_job_dir = params.get("resume_job_dir")
     if "resume_job_dir" in params:
+        if apple:
+            _invalid("Apple MPS does not support CUDA checkpoints")
         if not isinstance(resume_job_dir, str) or not resume_job_dir.strip():
             _invalid("params.resume_job_dir must be a non-empty string")
         resume_job_dir = Path(resume_job_dir)
@@ -113,7 +129,7 @@ def parse_request(spec):
     if type(skip_check) is not bool:
         _invalid("params.skip_check must be a boolean")
 
-    return {
+    request = {
         "source": source,
         "private": spec.get("private_mode", False),
         "output": output,
@@ -128,6 +144,18 @@ def parse_request(spec):
         "resume_job_dir": resume_job_dir,
         "clip_range": spec.get("clip_range"),
     }
+    if apple:
+        if output.suffix.lower() != ".mkv":
+            _invalid("Apple MPS requires an FFV1 Matroska intermediate")
+        if device != "auto" or staged_mode == "staged":
+            _invalid("Apple MPS requires automatic device selection and a single pass")
+        if dry_run:
+            _invalid("dry-run restoration is unavailable on Apple MPS")
+        request["allow_download"] = params.get("allow_download", True)
+        if type(request["allow_download"]) is not bool:
+            _invalid("params.allow_download must be a boolean")
+        request.update(staged_mode="single", staged_passes=1)
+    return request
 
 
 def is_out_of_memory(error):
@@ -433,7 +461,36 @@ def _kill_process_tree(proc):
         proc.wait(timeout=2.0)
 
 
+def _run_apple_ltx(session, request, modules):
+    from functools import partial
+
+    # Apply the CLI's memory requirement before staging or downloading the model.
+    try:
+        memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        memory = 0
+    if memory < MAC_LTX_MIN_GIB * 2**30:
+        raise EngineFailure("UNSUPPORTED", f"Kiyo LTX requires at least {MAC_LTX_MIN_GIB} GiB of unified memory")
+
+    # Both engines pin the same Kukkiri CLI. Share its MPS preflight, verified
+    # staging, private workspace, FFV1 clip timing and cancellation handling.
+    path = Path(__file__).resolve().parents[1] / "mosaic-kukkiri-kiyo-v4" / "entrypoint.py"
+    if not path.is_file():
+        raise EngineFailure("UNSUPPORTED", "Missing Kukkiri adapter. Reinstall the app.")
+    spec = importlib.util.spec_from_file_location("kiyo_v4", path)
+    kiyo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kiyo)
+    prepare = partial(kiyo._prepare_apple_weights, manifest=Path(__file__).with_name("macos-arm64") / "weights.json",
+                      weight_map=_APPLE_WEIGHTS)
+    try:
+        return kiyo.run_kukkiri_cli(session, request, modules, prepare_weights=prepare)
+    except kiyo.EngineFailure as error:
+        raise EngineFailure(error.code, str(error)) from error
+
+
 def run_kukkiri_ltx_cli(session, request, modules):
+    if os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps":
+        return _run_apple_ltx(session, request, modules)
     av, _, _ = modules
     if importlib.util.find_spec("kukkiri") is None:
         raise EngineFailure("MODEL_MISSING", "kukkiri package is not installed in the Engine environment")

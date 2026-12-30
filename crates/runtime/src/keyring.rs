@@ -31,11 +31,11 @@ impl SecretStore for MemorySecretStore {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[derive(Default)]
 pub struct OsSecretStore;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl SecretStore for OsSecretStore {
     fn set(&self, id: &str, value: &str) -> Result<(), SecretError> {
         keyring::Entry::new("Hinomo Studio", id)

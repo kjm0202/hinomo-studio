@@ -108,7 +108,12 @@ try {
     $repository = [IO.Directory]::GetParent($common).FullName
     $tracked = git ls-files engines
     Assert-ExitCode 'git ls-files'
-    $trackedEngines = @($tracked | Where-Object { $_ -cnotmatch '^engines/sdk/test_(watermark_detect|cli_progress)\.py$' })
+    # Apple-only helpers and dependency locks live beside the shared Windows adapters.
+    $trackedEngines = @($tracked | Where-Object {
+        $_ -cnotmatch '^engines/sdk/((test_)?apple_[a-z0-9_]+|test_watermark_detect|test_cli_progress)\.py$' -and
+        $_ -cnotmatch '^engines/mosaic-lada-basicvsrpp/' -and
+        $_ -cnotmatch '^engines/[^/]+/macos-arm64/(pyproject\.toml|uv\.lock|weights\.json|[^/]+\.py)$'
+    })
     Assert-FileList $trackedEngines $engineFiles
     Push-Location -LiteralPath $desktop
     try {

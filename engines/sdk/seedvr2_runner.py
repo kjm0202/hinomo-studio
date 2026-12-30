@@ -66,6 +66,10 @@ def parse_video_request(spec, defaults):
 
 
 def parse_request(spec, defaults):
+    apple = os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+    if apple:
+        # NumZ loads FP16 checkpoints and converts them to BF16 for MPS.
+        defaults = {**defaults, "precision": "fp16", "batch_size": 1, "blocks_to_swap": 0}
     request = parse_video_request(spec, defaults)
     params = spec["params"]
     precision = params.get("precision", defaults.get("precision", "fp8"))
@@ -98,7 +102,14 @@ def parse_request(spec, defaults):
         _invalid("params.blocks_to_swap must be a non-negative integer")
 
     device = params.get("device", "auto")
-    if type(device) is not str or device not in DEVICES:
+    if apple:
+        if device not in ("auto", "mps"):
+            _invalid("params.device must be auto or mps")
+        if request["output"].suffix.lower() != ".mkv":
+            _invalid("macOS uses an FFV1 .mkv intermediate")
+        if precision != "fp16" or request["attention"] != "sdpa" or blocks_to_swap != 0:
+            _invalid("SeedVR2 on Apple MPS requires fp16 weights, sdpa and blocks_to_swap=0")
+    elif type(device) is not str or device not in DEVICES:
         _invalid("params.device must be auto, cuda or cpu")
 
     return {
@@ -117,7 +128,9 @@ def parse_request(spec, defaults):
 def is_out_of_memory(error):
     torch = sys.modules.get("torch")
     oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-    return isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+    return (isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+            or (os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+                and "mps backend out of memory" in str(error).lower()))
 
 
 def load_modules():
@@ -182,7 +195,8 @@ WEIGHT_SETS = json.loads(Path(__file__).with_name("upscale_weights.json").read_t
 def check_download_root(root):
     model = checked_path(root).resolve()
     for key in ("HINOMO_SEEDVR2_DIR", "HINOMO_MANAGED_SEEDVR2_DIR",
-                "HINOMO_PROPAINTERX_DIR", "HINOMO_MANAGED_PROPAINTERX_DIR"):
+                "HINOMO_PROPAINTERX_DIR", "HINOMO_MANAGED_PROPAINTERX_DIR",
+                "HINOMO_MANAGED_DIFFUERASER_DIR"):
         if key in os.environ:
             source = checked_path(Path(os.environ[key])).resolve()
             if model.is_relative_to(source) or source.is_relative_to(model):
@@ -271,10 +285,27 @@ def seed_script():
     return source_script("seedvr2", "f7362118d67db1045f4374428a0f5c814c7d0b7a", "inference_cli.py")
 
 
+def _require_seedvr2_mps(request):
+    from apple_mps import require_mps
+
+    # NumZ's CLI sets both watermarks to zero at import time, disabling the
+    # allocator limit. Bound the worker before torch or the CLI is imported.
+    os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "1.0"
+    os.environ["PYTORCH_MPS_LOW_WATERMARK_RATIO"] = "0.9"
+    try:
+        import torch
+    except ImportError as error:
+        raise EngineFailure("UNSUPPORTED", f"missing NumZ runtime dependency: {error.name}") from error
+    require_mps(torch, request["device"], EngineFailure)
+
+
 def prepare_seedvr2(session, variant, request):
-    if ("HINOMO_SEEDVR2_DIR" in os.environ or "HINOMO_MANAGED_SEEDVR2_DIR" in os.environ
-            or (request["allow_download"] and not request["private_mode"] and os.getenv("HINOMO_OFFLINE") != "1")):
+    online = request["allow_download"] and not request["private_mode"] and os.getenv("HINOMO_OFFLINE") != "1"
+    if "HINOMO_SEEDVR2_DIR" in os.environ or "HINOMO_MANAGED_SEEDVR2_DIR" in os.environ or online:
         seed_script()
+    if os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps" and online and request["model_path"] is None:
+        # Fail before attempting a multi-GB download on an unsupported device.
+        _require_seedvr2_mps(request)
     precision = "fp8" if request["precision"] == "fp8" else "fp16"
     required = WEIGHT_SETS[f"seed-{variant}-{precision}"]
     dit = next(name for name in required if name.startswith("seedvr2_"))
@@ -290,21 +321,40 @@ def build_seedvr2_batch_upscaler(request, modules, model):
     _, cv2, numpy = modules
     model_dir, dit = model
     script = seed_script()
+    apple = os.getenv("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+    if apple:
+        _require_seedvr2_mps(request)
     sys.path.insert(0, str(script.parent))
     try:
         import torch
         import inference_cli
         if Path(inference_cli.__file__).resolve() != script:
             raise EngineFailure("UNSUPPORTED", "unexpected SeedVR2 module")
+        if apple:
+            from src.core.model_configuration import find_model_file
+
+            if inference_cli.get_gpu_backend() != "mps" or inference_cli._device_id_to_name("0") != "mps":
+                raise EngineFailure("UNSUPPORTED", "NumZ SeedVR2 did not select Apple MPS")
+            if inference_cli.DEFAULT_VAE != "ema_vae_fp16.safetensors":
+                raise EngineFailure("UNSUPPORTED", "unexpected SeedVR2 VAE")
+            # NumZ prefers files discovered in ./models/SEEDVR2 over --model_dir.
+            # Only allow the two files that prepare_weights verified.
+            for name in (dit, inference_cli.DEFAULT_VAE):
+                if Path(find_model_file(name, str(model_dir))).resolve() != (model_dir / name).resolve():
+                    raise EngineFailure("MODEL_MISSING", f"unexpected SeedVR2 weight location: {name}")
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", f"missing NumZ runtime dependency: {error.name}") from error
 
-    if request["device"] == "cpu" or not torch.cuda.is_available():
-        raise EngineFailure("UNSUPPORTED", "NumZ SeedVR2 requires CUDA")
-    if request["precision"] == "bf16" and not torch.cuda.is_bf16_supported():
-        raise EngineFailure("UNSUPPORTED", "CUDA device does not support bf16")
+    if not apple:
+        if request["device"] == "cpu" or not torch.cuda.is_available():
+            raise EngineFailure("UNSUPPORTED", "NumZ SeedVR2 requires CUDA")
+        if request["precision"] == "bf16" and not torch.cuda.is_bf16_supported():
+            raise EngineFailure("UNSUPPORTED", "CUDA device does not support bf16")
 
     attention = "flash_attn_2" if request["attention"] == "flash_attn" else "sdpa"
+    # The pinned CLI maps device ID 0 to MPS on Mac. Keep cached models on
+    # that device instead of transferring them to the CPU between batches.
+    offload = "0" if apple else "cpu"
     argv = [
         "inference_cli.py", str(request["source"]),
         "--model_dir", str(model_dir), "--dit_model", dit,
@@ -316,8 +366,10 @@ def build_seedvr2_batch_upscaler(request, modules, model):
         "--vae_decode_tile_size", str(request["vae_decode_tile_size"]),
         "--vae_encode_tile_overlap", str(request["vae_overlap"]),
         "--vae_decode_tile_overlap", str(request["vae_overlap"]),
-        "--cache_dit", "--cache_vae", "--dit_offload_device", "cpu", "--vae_offload_device", "cpu",
+        "--cache_dit", "--cache_vae", "--dit_offload_device", offload, "--vae_offload_device", offload,
     ]
+    if apple:
+        argv += ["--tensor_offload_device", "none"]
     try:
         original_argv, sys.argv = sys.argv, argv
         args = inference_cli.parse_arguments()
@@ -357,14 +409,99 @@ def estimate_total(container, stream, rate, clip_range):
     return 1
 
 
+def seek_video(source, stream, start):
+    # PyAV's seek target is absolute, while IPC clip bounds are relative to the video.
+    target = (stream.start_time or 0) + math.floor(start / stream.time_base)
+    source.seek(target, backward=True, stream=stream)
+
+
+class VideoWriter:
+    """Keep frame times through model batches, including the last FFV1 packet."""
+
+    def __init__(self, sink, stream, rate, preserve_pts):
+        self.sink, self.stream = sink, stream
+        self.period = Fraction(1, rate)
+        self.preserve_pts = preserve_pts
+        # Matroska stores timestamps in milliseconds. Round absolute positions
+        # once instead of accumulating rounded intervals at fractional rates.
+        self.time_base = Fraction(1, 1000) if preserve_pts else self.period
+        stream.codec_context.time_base = self.time_base
+        self.first = None
+        self.previous_pts = -1
+        self.pending = None
+        self.last_end = None
+        self.count = 0
+
+    @staticmethod
+    def seek_clip(source, stream, clip):
+        if clip["start_ms"]:
+            seek_video(source, stream, Fraction(clip["start_ms"], 1000))
+
+    def decode(self, source, stream, clip, *, seek=True):
+        start = Fraction(clip["start_ms"], 1000) if clip else 0
+        end = Fraction(clip["end_ms"], 1000) if clip else math.inf
+        origin = (stream.start_time or 0) * stream.time_base
+        if seek and clip:
+            self.seek_clip(source, stream, clip)
+        for frame in source.decode(stream):
+            moment = frame.pts * frame.time_base - origin if frame.pts is not None else None
+            if moment is not None and moment < start:
+                continue
+            if moment is not None and moment >= end:
+                self.last_end = end
+                break
+            duration = getattr(frame, "duration", 0)
+            duration = duration * frame.time_base if duration else self.period
+            yield frame, (moment, min(moment + duration, end) if moment is not None else None)
+
+    def write(self, frame, timing):
+        moment, end = timing
+        pts = self.count
+        if self.preserve_pts:
+            if moment is None:
+                moment = self.first + self.count * self.period if self.count else 0
+            if self.first is None:
+                self.first = moment
+            pts = round((moment - self.first) / self.time_base)
+            # Upstream decoders can repeat a damaged frame with its old PTS.
+            pts = max(pts, self.previous_pts + 1)
+            self.previous_pts = pts
+            self.frame_end = end
+        frame.pts, frame.time_base = pts, self.time_base
+        self._encode(frame)
+        self.count += 1
+
+    def _encode(self, frame):
+        for packet in self.stream.encode(frame):
+            if not self.preserve_pts:
+                self.sink.mux(packet)
+                continue
+            if self.pending is not None:
+                self._mux_pending(packet.pts)
+            self.pending = packet
+
+    def _mux_pending(self, end_pts):
+        # FFV1 ignores frame.duration. The muxer reads duration from the packet.
+        self.pending.duration = max(1, end_pts - self.pending.pts)
+        self.sink.mux(self.pending)
+        self.pending = None
+
+    def finish(self):
+        self._encode(None)
+        if self.pending is not None:
+            end = self.last_end if self.last_end is not None else self.frame_end
+            end_pts = round((end - self.first) / self.time_base) if end is not None else 0
+            if end_pts <= self.pending.pts:
+                end_pts = self.pending.pts + round(self.period / self.time_base)
+            self._mux_pending(end_pts)
+
+
 def encode_frames(session, engine_id, request, modules, upscaler_factory):
     av, cv2, _ = modules
     output = request["output"]
     codec = CODECS[output.suffix.lower()]
     clip = request["clip_range"]
     batch_size = request["batch_size"]
-    start_seconds = clip["start_ms"] / 1000.0 if clip else 0.0
-    end_seconds = clip["end_ms"] / 1000.0 if clip else math.inf
 
     try:
         source = av.open(str(request["source"]))
@@ -390,7 +527,7 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
         scale, output_size = resolve_target(request["target"], in_width, in_height)
         upscale_batch = upscaler_factory(scale)
         if clip:
-            source.seek(clip["start_ms"] * 1000, backward=True)
+            VideoWriter.seek_clip(source, stream, clip)
 
         output.parent.mkdir(parents=True, exist_ok=True)
         with av.open(str(output), "w") as sink:
@@ -403,12 +540,12 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
             else:
                 context.pix_fmt = "yuv420p"
                 context.options = {"crf": "18", "preset": "medium"}
-            time_base = Fraction(rate.denominator, rate.numerator)
-            context.time_base = time_base
+            writer = VideoWriter(sink, video, rate, codec == "ffv1")
 
             done = 0
             batch_idx = 0
             buffer = []
+            timings = []
 
             def flush_batch():
                 nonlocal done, batch_idx
@@ -421,15 +558,14 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
                 buffer.clear()
                 if results is None or session.cancelled.is_set():
                     return False
-                for upscaled in results:
+                for upscaled, timing in zip(results, timings, strict=True):
                     if session.cancelled.is_set():
                         return False
                     rgb = finish_frame(upscaled, output_size, cv2)
                     frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format=context.pix_fmt)
-                    frame.pts, frame.time_base = done, time_base
-                    for packet in video.encode(frame):
-                        sink.mux(packet)
+                    writer.write(frame, timing)
                     done += 1
+                timings.clear()
                 session.progress(
                     done,
                     max(total, done),
@@ -437,15 +573,11 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
                 )
                 return True
 
-            for decoded in source.decode(stream):
-                moment = decoded.time if decoded.time is not None else start_seconds
-                if moment < start_seconds:
-                    continue
-                if moment >= end_seconds:
-                    break
+            for decoded, timing in writer.decode(source, stream, clip, seek=False):
                 if session.cancelled.is_set():
                     return False
                 buffer.append(decoded.to_ndarray(format="rgb24")[:in_height, :in_width].copy())
+                timings.append(timing)
                 if len(buffer) >= batch_size:
                     if not flush_batch():
                         return False
@@ -455,8 +587,7 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
                 return False
             if done == 0:
                 _invalid("no frames fall inside the requested range")
-            for packet in video.encode(None):
-                sink.mux(packet)
+            writer.finish()
         session.progress(done, done, f"upscale complete ({engine_id})")
     return True
 
@@ -470,10 +601,13 @@ def run(session, engine_id, request, prepare, build):
             return 0
     modules = load_modules()
     _, cv2, numpy = modules
-    if request["dry_run"]:
-        factory = lambda scale: build_dry_run_batch_upscaler({**request, "scale": scale}, cv2, numpy)
-    else:
-        factory = lambda scale: build({**request, "scale": scale}, modules, model)
+
+    def factory(scale):
+        request["scale"] = scale
+        if request["dry_run"]:
+            return build_dry_run_batch_upscaler(request, cv2, numpy)
+        return build(request, modules, model)
+
     finished = False
     try:
         finished = encode_frames(session, engine_id, request, modules, factory)

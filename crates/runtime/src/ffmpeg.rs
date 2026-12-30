@@ -1,5 +1,5 @@
 use crate::supervisor::is_link;
-use hinomo_media::{MediaTools, MediaToolsSource};
+use hinomo_media::{MediaTools, MediaToolsSource, VideoBackend, VideoCodec};
 use serde::Serialize;
 use std::{
     fs, io,
@@ -25,6 +25,8 @@ pub struct FfmpegStatus {
     pub ffprobe_path: Option<PathBuf>,
     pub version: Option<String>,
     pub auto_install_supported: bool,
+    pub video_backend: VideoBackend,
+    pub supported_codecs: Vec<VideoCodec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -52,37 +54,48 @@ pub fn detect_ffmpeg_status(
     data_dir: &Path,
     current: Option<&MediaTools>,
 ) -> FfmpegStatus {
-    let supported = auto_install_supported();
-    if let Some((tools, source, version)) = MediaTools::discover_verified(app_dir, Some(data_dir)) {
-        return FfmpegStatus {
-            available: true,
-            source,
-            ffmpeg_path: Some(tools.ffmpeg_path().to_path_buf()),
-            ffprobe_path: Some(tools.ffprobe_path().to_path_buf()),
-            version: Some(version),
-            auto_install_supported: supported,
-        };
-    }
-    if let Some(tools) = current {
-        if let Some(version) = tools.probe_version() {
-            return FfmpegStatus {
-                available: true,
-                source: MediaToolsSource::SystemPath,
-                ffmpeg_path: Some(tools.ffmpeg_path().to_path_buf()),
-                ffprobe_path: Some(tools.ffprobe_path().to_path_buf()),
-                version: Some(version),
-                auto_install_supported: supported,
-            };
-        }
-    }
-    FfmpegStatus {
-        available: false,
-        source: MediaToolsSource::Missing,
-        ffmpeg_path: None,
-        ffprobe_path: None,
-        version: None,
-        auto_install_supported: supported,
-    }
+    detect_with_tools(app_dir, data_dir, current).0
+}
+
+pub fn detect_with_tools(
+    app_dir: Option<&Path>,
+    data_dir: &Path,
+    current: Option<&MediaTools>,
+) -> (FfmpegStatus, Option<MediaTools>) {
+    let detected = MediaTools::discover_verified(app_dir, Some(data_dir)).or_else(|| {
+        let tools = current?;
+        Some((
+            tools.clone(),
+            MediaToolsSource::SystemPath,
+            tools.probe_version()?,
+        ))
+    });
+    let Some((tools, source, version)) = detected else {
+        return (
+            FfmpegStatus {
+                available: false,
+                source: MediaToolsSource::Missing,
+                ffmpeg_path: None,
+                ffprobe_path: None,
+                version: None,
+                auto_install_supported: auto_install_supported(),
+                video_backend: VideoBackend::native(),
+                supported_codecs: vec![],
+            },
+            None,
+        );
+    };
+    let status = FfmpegStatus {
+        available: true,
+        source,
+        ffmpeg_path: Some(tools.ffmpeg_path().to_path_buf()),
+        ffprobe_path: Some(tools.ffprobe_path().to_path_buf()),
+        version: Some(version),
+        auto_install_supported: auto_install_supported(),
+        video_backend: tools.video_backend(),
+        supported_codecs: tools.supported_codecs().to_vec(),
+    };
+    (status, Some(tools))
 }
 
 pub async fn install_managed_ffmpeg<F>(
@@ -253,6 +266,8 @@ where
     let status = FfmpegStatus {
         available: true,
         source: MediaToolsSource::Managed,
+        video_backend: tools.video_backend(),
+        supported_codecs: tools.supported_codecs().to_vec(),
         ffmpeg_path: Some(dest_ffmpeg),
         ffprobe_path: Some(dest_ffprobe),
         version: Some(version),

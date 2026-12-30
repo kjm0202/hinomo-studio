@@ -1,0 +1,7 @@
+{
+  "detector.json": "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429",
+  "detector.safetensors": "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327",
+  "restorer.safetensors": "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766",
+  "detectors/detector-v2/detector.json": "8243d669afe2c1930f6f78347c1071aefe81cdf7c4196c229ffbfd3d991029a8",
+  "detectors/detector-v2/detector.safetensors": "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4"
+}

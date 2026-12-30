@@ -389,16 +389,19 @@ assert mod.parse_request(base)["skip_check"] is False
 assert mod.parse_request({**base, "params": {"skip_check": True}})["skip_check"] is True
 
 captured = []
+environments = []
 class FakeProc:
     returncode = 0
+    message = "skipped: already uncensored or restored. Use --skip-check to restore anyway.\n"
     def __init__(self, cmd, **_kw):
         captured.append(list(cmd))
+        environments.append(_kw["env"])
         import io
-        self.stdout = io.StringIO("skipped: already uncensored or restored. Use --skip-check to restore anyway.\n")
+        self.stdout = io.StringIO(self.message)
     def poll(self):
-        return 0
+        return self.returncode
     def wait(self, timeout=None):
-        return 0
+        return self.returncode
 
 class DummySession:
     def __init__(self):
@@ -421,13 +424,34 @@ try:
         assert "skip pre-check" in str(exc).lower(), str(exc)
     assert "--skip-check" in captured[0], captured[0]
 
-    req_default = mod.parse_request(base)
+    # Real v0.19.9 returns 2 on pre-check skips. The CLI uses "normal" for medium.
+    FakeProc.returncode = 2
+    mod.os.environ["HINOMO_COMPUTE_BACKEND"] = "apple_mps"
+    mod.os.environ["KUKKIRI_WEIGHTS"] = str(pathlib.Path(out_path).parent / "weights")
+    mod.os.environ.pop("KUKKIRI_DEVICE", None)
+    mod._check_mps = lambda: None
+    mod._prepare_apple_weights = lambda session, request, tmp_dir: pathlib.Path(mod.os.environ["KUKKIRI_WEIGHTS"])
+    req_default = mod.parse_request({**base, "private_mode": True, "params": {"sensitivity": "medium"}})
     try:
         mod.run_kukkiri_cli(DummySession(), req_default, (av, None, None))
         raise AssertionError("expected EngineFailure")
     except mod.EngineFailure as exc:
         assert exc.code == "INVALID_INPUT", exc.code
     assert "--skip-check" not in captured[1], captured[1]
+    assert captured[1][captured[1].index("--sensitivity") + 1] == "normal"
+    assert captured[1][captured[1].index("--weights") + 1] == mod.os.environ["KUKKIRI_WEIGHTS"]
+    assert environments[1]["KUKKIRI_DEVICE"] == "mps"
+    assert "KUKKIRI_DEVICE" not in mod.os.environ
+    work = pathlib.Path(environments[1]["KUKKIRI_TEMP"])
+    assert work.parent == pathlib.Path(out_path).parent and not work.exists()
+    assert pathlib.Path(environments[1]["KUKKIRI_LOG_DIR"]).parent == work
+    FakeProc.returncode = 1
+    FakeProc.message = "RuntimeError: MPS backend out of memory\n"
+    try:
+        mod.run_kukkiri_cli(DummySession(), req_default, (av, None, None))
+        raise AssertionError("expected EngineFailure")
+    except mod.EngineFailure as exc:
+        assert exc.code == "OOM", exc.code
 finally:
     mod.importlib.util.find_spec = orig_find
     mod.subprocess.Popen = orig_popen
@@ -489,6 +513,18 @@ assert frames == 12, frames
 
 cancelled_mp4 = pathlib.Path(mp4_path).with_name("cancelled.mp4")
 assert mod._prepare_nvdec_input(DummySession(cancelled=True), mkv_path, cancelled_mp4, None, av) is False
+
+# A Mac clip keeps its exact half-open frame range without an H.264 round trip.
+clip = pathlib.Path(mp4_path).with_name("clip.mkv")
+assert mod._prepare_input(DummySession(), mkv_path, clip, {"start_ms":125,"end_ms":375}, av, "ffv1")
+with av.open(mkv_path) as original:
+    expected = [f.to_ndarray(format="rgb24") for f in original.decode(video=0)][3:9]
+with av.open(str(clip)) as prepared:
+    video = prepared.streams.video[0]
+    assert video.codec_context.name == "ffv1" and video.codec_context.pix_fmt == "bgr0"
+    got = [f.to_ndarray(format="rgb24") for f in prepared.decode(video=0)]
+assert len(got) == 6
+assert all((f == g).all() for f, g in zip(expected, got))
 "#;
     let output = Command::new(python())
         .args([

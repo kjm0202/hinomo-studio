@@ -1,10 +1,41 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { installCandidates, settingsDestination, isTrialStage } from "../engineSettings.ts";
-import { translate } from "../i18n.ts";
+import { engineInstallToast, installCandidates, settingsDestination, isTrialStage } from "../engineSettings.ts";
+import { translate, type MessageKey } from "../i18n.ts";
 
 const video = { id: "watermark-lama", stage: "watermark_removal", installed: false } as const;
 const speech = { id: "stt-whisperx", stage: "speech_recognition", installed: false } as const;
+
+test("cancelled installs are temporary localized notices and a retry replaces them", () => {
+  const engine = { id: video.id, display_name: "LaMa" };
+  for (const lang of ["en", "ko", "zh-CN"] as const) {
+    const t = (key: MessageKey) => translate(lang, key);
+    const retry = engineInstallToast(engine, t, { ok: true });
+    for (const error of ["installation cancelled", new Error("installation cancelled")]) {
+      const notice = engineInstallToast(engine, t, { ok: false, error });
+      assert.equal(notice.type, "info");
+      assert.equal(notice.isAutoHide, true);
+      assert.equal(notice.uniqueID, retry.uniqueID);
+      assert.ok(notice.body !== retry.body);
+      assert.ok(notice.body.includes("LaMa"));
+      if (lang === "ko") assert.equal(notice.body, "LaMa 설치를 취소했습니다.");
+      if (lang === "zh-CN") assert.ok(notice.body.includes("取消"));
+    }
+  }
+});
+
+test("real installation failures stay visible and are scoped to the affected engine", () => {
+  const t = (key: MessageKey) => translate("ko", key);
+  const engine = { id: video.id, display_name: "LaMa" };
+  const message = "installation cancelled: cleanup failed";
+  const failed = engineInstallToast(engine, t, { ok: false, error: new Error(message) });
+  assert.equal(failed.type, "error");
+  assert.equal(failed.body, message);
+  assert.equal(failed.isAutoHide, false);
+  assert.equal(failed.uniqueID, engineInstallToast(engine, t, { ok: true }).uniqueID);
+  const other = engineInstallToast({ id: "upscale-tspan", display_name: "TSPAN" }, t, { ok: true });
+  assert.ok(failed.uniqueID !== other.uniqueID);
+});
 
 test("navigation preserves the last category without reopening an install dialog", () => {
   const selected = settingsDestination("all", video);

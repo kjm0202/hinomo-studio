@@ -1,4 +1,4 @@
-"""Check the Windows runtime inventory against Cargo.lock and the published crate links."""
+"""Check desktop runtime inventories against Cargo.lock and the published crate links."""
 
 import re
 import subprocess
@@ -8,15 +8,15 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = {"hinomo-core", "hinomo-runtime", "hinomo-media", "hinomo-desktop"}
 
 
-def main():
+def check_inventory(target, filename):
     cargo = subprocess.check_output([
-        "cargo", "tree", "--locked", "--target", "x86_64-pc-windows-msvc",
+        "cargo", "tree", "--locked", "--target", target,
         "-p", "hinomo-desktop", "--features", "custom-protocol", "-e", "normal,no-proc-macro",
         "--prefix", "none", "--format", "{p}",
     ], cwd=ROOT, encoding="utf-8")
     packages = {(name, version) for name, version in re.findall(r"^(\S+) v(\S+)", cargo, re.M)
                 if name not in WORKSPACE}
-    notices = (ROOT / "THIRD-PARTY-NOTICES.md").read_text(encoding="utf-8")
+    notices = (ROOT / filename).read_text(encoding="utf-8")
     inventory = notices.split("## Runtime Inventory")[1].split("## License texts")[0]
     listed = []
     mpl = []
@@ -28,11 +28,15 @@ def main():
         if license_name == "MPL-2.0":
             mpl.extend(items)
     missing, extra = packages - set(listed), set(listed) - packages
-    print(f"Windows MSVC external={len(packages)} inventory={len(listed)} missing={len(missing)} extra={len(extra)}")
+    print(f"{target} external={len(packages)} inventory={len(listed)} missing={len(missing)} extra={len(extra)}")
     if missing or extra or len(listed) != len(packages):
         raise SystemExit(f"Inventory mismatch or duplicates. Missing {sorted(missing)}, extra {sorted(extra)}")
     if f"| Rust runtime | {len(packages)} external crates |" not in notices:
         raise SystemExit("Incorrect runtime total")
+    if target == "aarch64-apple-darwin":
+        if mpl != [("option-ext", "0.2.0")] or "THIRD-PARTY-NOTICES.md" not in notices:
+            raise SystemExit("Check the shared MPL source attribution")
+        return
     if len(mpl) != 1 or f"One Rust runtime crate, `{' '.join(mpl[0])}`, uses MPL-2.0" not in notices:
         raise SystemExit("Incorrect MPL-2.0 runtime attribution")
     if f"The other {len(packages) - len(mpl)} Rust crates," not in notices:
@@ -43,4 +47,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    check_inventory("x86_64-pc-windows-msvc", "THIRD-PARTY-NOTICES.md")
+    check_inventory("aarch64-apple-darwin", "THIRD-PARTY-NOTICES-macOS.md")

@@ -11,6 +11,7 @@ import { LanguageContext } from "./lib/language";
 import { readPreferences, updatePreferences } from "./lib/preferences";
 import { createEngineCatalog, settingsDestination, type SettingsDestination, type SettingsTarget } from "./lib/engineSettings";
 import { createPowerCountdown } from "./lib/powerCountdown";
+import { isMacBackend } from "./lib/platform";
 import { cancelPowerAction, onPowerCountdown, schedulePowerAction } from "./lib/tauriBridge";
 import type { PowerCountdownEvent } from "./lib/types";
 import { Icon } from "@astryxdesign/core/Icon";
@@ -124,7 +125,9 @@ function AppView({ startup }: { startup: PortableStartup }) {
   };
   const [engines, setEngines] = useState<EngineCatalogItem[]>([]);
   const [enginesLoaded, setEnginesLoaded] = useState(false);
+  const [engineLoadFailed, setEngineLoadFailed] = useState(false);
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
+  const mac = isMacBackend(engines, ffmpegStatus);
   const [ffmpegProgress, setFfmpegProgress] =
     useState<FfmpegInstallProgressEvent | null>(null);
   const [isInstallingFfmpeg, setIsInstallingFfmpeg] = useState(false);
@@ -141,7 +144,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
   const sessionDismissedTag = useRef("");
 
   useEffect(() => {
-    if (startup !== "ready" || privateMode || initialCheck.current) return;
+    if (startup !== "ready" || privateMode || mac || !enginesLoaded || initialCheck.current) return;
     const request = ++appRequest.current;
     setAppChecking(true);
     initialCheck.current = checkAppUpdate(privateMode, false);
@@ -152,7 +155,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
     }).finally(() => {
       if (request === appRequest.current) setAppChecking(false);
     });
-  }, [privateMode, startup]);
+  }, [enginesLoaded, mac, privateMode, startup]);
 
   const onCheckAppUpdate = async () => {
     const request = ++appRequest.current;
@@ -247,6 +250,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
   const [{ refresh: refreshEngines, changePaths }] = useState(() =>
     createEngineCatalog(listEngines, saveEnginePaths, items => {
       setEngines(items);
+      setEngineLoadFailed(false);
       setEnginesLoaded(true);
     }, setPathLocks)
   );
@@ -303,12 +307,15 @@ function AppView({ startup }: { startup: PortableStartup }) {
 
   useEffect(() => {
     if (portable.recovery) return;
-    void refreshEngines();
+    void refreshEngines().catch(error => {
+      setEngineLoadFailed(true);
+      appendActivity(String(error));
+    });
     void refreshFfmpeg();
     void refreshJobs();
     void refreshProfiles();
     void refreshDictionaries();
-  }, [portable.recovery, refreshEngines, refreshFfmpeg, refreshJobs, refreshProfiles, refreshDictionaries]);
+  }, [portable.recovery, refreshEngines, refreshFfmpeg, refreshJobs, refreshProfiles, refreshDictionaries, appendActivity]);
 
   useEffect(() => {
     if (portable.recovery) return;
@@ -477,7 +484,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
         }
       >
         <VStack height="100%" gap={0}>
-          <AppUpdateBanner onDismiss={onDismissAppUpdate} portable={portable} busy={appChecking || portable.running} />
+          {!mac && <AppUpdateBanner onDismiss={onDismissAppUpdate} portable={portable} busy={appChecking || portable.running} />}
           {!portable.recovery && route !== "engines" && ffmpegStatus && !ffmpegStatus.available && (
             <Banner
               status="warning"
@@ -490,7 +497,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
                     : t(
                         ffmpegStatus.auto_install_supported
                           ? "ffmpegMissingDesc"
-                          : "ffmpegManualDesc"
+                          : mac ? "macFfmpeg" : "ffmpegManualDesc"
                       )
               }
               endContent={
@@ -537,15 +544,18 @@ function AppView({ startup }: { startup: PortableStartup }) {
             style={{ minHeight: 0, display: route === "workbench" ? undefined : "none" }}
           >
             <WorkbenchPage
+              mac={mac}
+              ffmpegStatus={ffmpegStatus}
               {...operationProps}
               isVisible={route === "workbench"}
               engines={engines}
               enginesLoaded={enginesLoaded}
+              engineLoadFailed={engineLoadFailed}
               jobs={jobs}
               translationProfiles={translationProfiles}
               termDictionaries={termDictionaries}
               privateMode={privateMode}
-              powerEventsReady={powerEventsReady}
+              powerEventsReady={powerEventsReady && !mac}
               onSchedulePower={power.schedule}
               activityLog={activityLog}
               onPrivateModeChange={changePrivateMode}
@@ -556,7 +566,7 @@ function AppView({ startup }: { startup: PortableStartup }) {
               onAppendActivity={appendActivity}
             />
           </VStack>}
-          {route === "help" && <HelpPage />}
+          {route === "help" && <HelpPage mac={mac} />}
           {route === "engines" && (
             <EngineSettingsPage
               hasActiveJob={hasActiveJob}

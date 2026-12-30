@@ -1,4 +1,6 @@
-use crate::catalog::EngineCatalog;
+use crate::catalog::{ComputeBackend, EngineCatalog};
+#[cfg(target_os = "macos")]
+pub mod apple;
 use async_trait::async_trait;
 use hinomo_core::domain::{HardwareTier, OomBackoffDelta};
 use hinomo_core::ipc::{
@@ -30,6 +32,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RecoveryError {
+    #[error("Apple Silicon with a Metal device is required")]
+    MetalUnavailable,
     #[error("GPU memory query failed")]
     QueryFailed,
     #[error("GPU memory recovery timed out")]
@@ -38,6 +42,12 @@ pub enum RecoveryError {
 
 #[async_trait]
 pub trait GpuMonitor: Send + Sync {
+    fn backend(&self) -> ComputeBackend {
+        ComputeBackend::Cuda
+    }
+    fn unified_memory_ready(&self) -> Result<bool, RecoveryError> {
+        Err(RecoveryError::QueryFailed)
+    }
     async fn available_vram_mb(&self) -> Result<u64, RecoveryError>;
     async fn total_vram_mb(&self) -> Result<u64, RecoveryError> {
         self.available_vram_mb().await
@@ -196,6 +206,8 @@ impl Default for SupervisorConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedArtifact {
     path: PathBuf,
+    // Read from a silent FFV1 checkpoint during validation, including on resume.
+    pub(crate) ffv1_duration_ms: Option<u64>,
 }
 
 impl ValidatedArtifact {
@@ -216,15 +228,18 @@ impl ValidatedArtifact {
                 "invalid artifact",
             ));
         }
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            ffv1_duration_ms: None,
+        })
     }
 
     pub(crate) async fn verify_media(
-        &self,
+        mut self,
         tools: &MediaTools,
         validation: &ArtifactValidation,
         timeout: Duration,
-    ) -> io::Result<()> {
+    ) -> io::Result<Self> {
         if let ArtifactValidation::Media(expectation) = validation {
             let probe = tools.probe_command(&self.path);
             let output = time::timeout(
@@ -244,8 +259,14 @@ impl ValidatedArtifact {
             }
             let info = hinomo_media::parse_ffprobe(&output.stdout).map_err(io::Error::other)?;
             expectation.validate(&info).map_err(io::Error::other)?;
+            if info.video_codec == "ffv1"
+                && info.audio_codecs.is_empty()
+                && info.subtitle_codecs.is_empty()
+            {
+                self.ffv1_duration_ms = Some((info.duration_seconds * 1000.0).round() as u64);
+            }
         }
-        Ok(())
+        Ok(self)
     }
 }
 
@@ -268,6 +289,7 @@ pub struct AttemptReport {
     pub stderr_tail: Vec<u8>,
     pub stderr_bytes: u64,
     pub tree_terminated: bool,
+    pub gpu_checked: bool,
     pub available_before_mb: Option<u64>,
     pub oom_backoff: Option<OomBackoffDelta>,
     pub started_at: std::time::Instant,
@@ -333,7 +355,22 @@ impl Supervisor {
         self
     }
 
+    pub fn backend(&self) -> ComputeBackend {
+        self.monitor.backend()
+    }
+
     pub async fn check_available(&self, required_mb: u64) -> Result<Option<u64>, RecoveryError> {
+        if self.backend() == ComputeBackend::AppleMps {
+            let deadline = Instant::now() + self.config.recovery_timeout;
+            while !self.monitor.unified_memory_ready()? {
+                if Instant::now() >= deadline {
+                    return Err(RecoveryError::Timeout);
+                }
+                time::sleep_until((Instant::now() + self.config.recovery_interval).min(deadline))
+                    .await;
+            }
+            return Ok(None);
+        }
         wait_for_vram(
             self.monitor.as_ref(),
             required_mb.max(1),
@@ -372,7 +409,7 @@ impl Supervisor {
         {
             return Err(SupervisorError::InvalidRequest);
         }
-        request.required_vram_mb = EngineCatalog::builtin()
+        request.required_vram_mb = EngineCatalog::for_backend(self.backend())
             .and_then(|catalog| {
                 catalog.gpu_requirement(&request.spec.engine_id, None, request.required_vram_mb)
             })
@@ -509,19 +546,15 @@ impl Supervisor {
             .as_deref()
             .and_then(|path| validate_result(work.path(), &expected_path, path).ok());
         let result = match candidate {
-            Some(artifact)
-                if artifact
-                    .verify_media(
-                        &self.media_tools.get(),
-                        &request.validation,
-                        self.config.io_timeout,
-                    )
-                    .await
-                    .is_ok() =>
-            {
-                Some(artifact)
-            }
-            _ => None,
+            Some(artifact) => artifact
+                .verify_media(
+                    &self.media_tools.get(),
+                    &request.validation,
+                    self.config.io_timeout,
+                )
+                .await
+                .ok(),
+            None => None,
         };
         let disposition = if cancelled || cancel.is_cancelled() {
             AttemptDisposition::Cancelled
@@ -552,6 +585,7 @@ impl Supervisor {
             stderr_tail,
             stderr_bytes,
             tree_terminated: true,
+            gpu_checked: true,
             available_before_mb,
             oom_backoff: None,
             started_at,
@@ -570,6 +604,7 @@ fn cancelled_before_spawn(attempt_id: String) -> AttemptReport {
         stderr_tail: Vec::new(),
         stderr_bytes: 0,
         tree_terminated: true,
+        gpu_checked: false,
         available_before_mb: None,
         oom_backoff: None,
         started_at: now,
@@ -758,6 +793,26 @@ async fn drain_stderr(mut stderr: impl AsyncRead + Unpin, capacity: usize) -> (V
     (tail.into(), total)
 }
 
+#[cfg(target_os = "macos")]
+async fn query_exiting_group(
+    deadline: Instant,
+    mut probe: impl FnMut() -> io::Result<bool>,
+) -> io::Result<bool> {
+    // On macOS a process-group probe can briefly return EPERM after the leader
+    // exits while a descendant is being reaped. This does not prove the group
+    // is gone. Retry the read-only probe within the original shutdown budget.
+    loop {
+        match probe() {
+            Err(error)
+                if error.raw_os_error() == Some(libc::EPERM) && Instant::now() < deadline =>
+            {
+                time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(20))).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 impl ProcessTree {
     async fn attach(child: &mut tokio::process::Child) -> Result<Self, SupervisorError> {
         let pid = child.id().ok_or(SupervisorError::TreeTermination)?;
@@ -799,7 +854,11 @@ impl ProcessTree {
         let deadline = Instant::now() + timeout;
         let mut signalled = false;
         loop {
-            let active = self.active().map_err(|error| {
+            #[cfg(target_os = "macos")]
+            let probe = query_exiting_group(deadline, || self.active()).await;
+            #[cfg(not(target_os = "macos"))]
+            let probe = self.active();
+            let active = probe.map_err(|error| {
                 eprintln!("tree query failed pid={}: {error}", self.pid);
                 SupervisorError::TreeTermination
             })?;
@@ -1138,7 +1197,109 @@ impl Drop for ProcessTree {
 
 #[cfg(test)]
 mod tests {
-    use super::private_progress_label;
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_process_group_probe_requires_a_confirmed_result_after_eperm() {
+        for present in [true, false] {
+            let mut answers =
+                [Err(io::Error::from_raw_os_error(libc::EPERM)), Ok(present)].into_iter();
+            let confirmed = query_exiting_group(Instant::now() + Duration::from_secs(1), || {
+                answers.next().unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(confirmed, present);
+            assert_eq!(answers.len(), 0);
+        }
+        let denied = query_exiting_group(Instant::now(), || {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(denied.raw_os_error(), Some(libc::EPERM));
+        let mut calls = 0;
+        let other = query_exiting_group(Instant::now() + Duration::from_secs(1), || {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(other.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(calls, 1);
+    }
+
+    struct UnifiedMemory(AtomicBool);
+
+    #[async_trait]
+    impl GpuMonitor for UnifiedMemory {
+        fn backend(&self) -> ComputeBackend {
+            ComputeBackend::AppleMps
+        }
+
+        async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+            panic!("VRAM is not a measure of unified memory pressure")
+        }
+
+        fn unified_memory_ready(&self) -> Result<bool, RecoveryError> {
+            Ok(self.0.load(Ordering::Relaxed))
+        }
+    }
+
+    #[tokio::test]
+    async fn unified_memory_pressure_times_out_recovers_and_allows_cancellation() {
+        let monitor = Arc::new(UnifiedMemory(AtomicBool::new(false)));
+        let supervisor = Supervisor::new(
+            monitor.clone(),
+            SupervisorConfig {
+                recovery_interval: Duration::from_millis(2),
+                recovery_timeout: Duration::from_millis(50),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            supervisor.check_available(6000).await,
+            Err(RecoveryError::Timeout)
+        );
+        monitor.0.store(true, Ordering::Relaxed);
+        assert_eq!(supervisor.check_available(u64::MAX).await, Ok(None));
+        monitor.0.store(false, Ordering::Relaxed);
+        let work = tempfile::tempdir().unwrap();
+        let source = work.path().join("source.mp4");
+        std::fs::write(&source, b"test").unwrap();
+        let request = AttemptRequest {
+            command: EngineCommand {
+                program: "must-not-run".into(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            job_id: "job".into(),
+            stage_id: "stage".into(),
+            spec: serde_json::from_value(serde_json::json!({
+                "engine_id":"mosaic-kukkiri-kiyo-v4", "attempt":1,
+                "source_media":source, "output_path":"result.mkv",
+                "private_mode":false, "params":{}
+            }))
+            .unwrap(),
+            work_root: work.path().to_owned(),
+            required_vram_mb: 6000,
+            validation: ArtifactValidation::default(),
+        };
+        let cancel = CancellationToken::new();
+        let (_, result) = tokio::join!(
+            async {
+                time::sleep(Duration::from_millis(5)).await;
+                cancel.cancel()
+            },
+            supervisor.execute(request, cancel.clone())
+        );
+        let report = result.unwrap();
+        assert_eq!(report.disposition, AttemptDisposition::Cancelled);
+        assert!(!report.gpu_checked && report.available_before_mb.is_none());
+    }
+
     #[test]
     fn private_progress_only_exposes_known_stage_labels() {
         for (input, label) in [

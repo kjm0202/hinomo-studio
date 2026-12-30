@@ -28,7 +28,7 @@ export function SubtitleSettings({
   installButton: (engine?: EngineCatalogItem) => ReactNode;
 }) {
   const {
-    t, batch, sourcePath, subtitleEnabled, setSubtitleEnabled, sttEngineId, setSttEngineId,
+    mac, macSpeechOptions, t, batch, sourcePath, subtitleEnabled, setSubtitleEnabled, sttEngineId, setSttEngineId,
     sourceLanguage, setSourceLanguage, targetLanguage, setTargetLanguage, dryRunStt, setDryRunStt,
     remoteProfileId, setRemoteProfileId, localProfileId, setLocalProfileId, localOnly, setLocalOnly,
     dictionaryName, setDictionaryName, writeSrt, setWriteSrt, dualSubtitles, setDualSubtitles,
@@ -37,6 +37,41 @@ export function SubtitleSettings({
     localProfileOptions, dictionaryOptions,
   } = subtitles;
 
+  const speechOptions = mac ? macSpeechOptions : STT_ENGINE_OPTIONS;
+  const hasVideo = activeStageOrder.length > 0;
+  const muxSwitch = (
+    <Switch
+      label={t(mac ? "macSoftMux" : "softMux")}
+      description={t(!hasVideo ? "softMuxDisabledDesc" : mac ? "macSoftMuxDesc" : "softMuxEnabledDesc")}
+      value={softMux}
+      isDisabled={!hasVideo}
+      onChange={manualChange(setSoftMux)}
+      labelPosition="start"
+      labelSpacing="spread"
+      size="sm"
+    />
+  );
+  const engineSelector = (
+    <Selector
+      label={t("sttEngine")}
+      labelTooltip={t(mac ? "macSpeech" : "speechHint")}
+      value={sttEngineId}
+      onChange={(val) => {
+        if (!speechOptions.some(option => option.value === val)) return;
+        if (val === "stt-kotoba-whisper" || val === "stt-whisperx") {
+          markManualEdit();
+          setSttEngineId(val);
+        }
+      }}
+      options={speechOptions}
+      size="sm"
+    />
+  );
+
+  const engine = enginesById.get(sttEngineId);
+  const weightSize = engine?.estimated_weights_gb ?? (sttEngineId === "stt-whisperx" ? 4.4 : 1.5);
+  const japaneseOnly = mac && sttEngineId === "stt-kotoba-whisper";
+
   return (
     <VStack gap={3}>
       <Heading level={3} accessibilityLevel={2}>
@@ -44,35 +79,25 @@ export function SubtitleSettings({
       </Heading>
       <Switch
         label={t("enableSubtitles")} labelTooltip={t("speechHint")}
-        description={t("subtitleSectionDesc")}
+        description={t(mac ? "macSpeech" : "subtitleSectionDesc")}
         value={subtitleEnabled}
         onChange={manualChange(setSubtitleEnabled)}
         labelPosition="start"
         labelSpacing="spread"
         size="sm"
       />
-      {subtitleEnabled && (
+      {subtitleEnabled && speechOptions.length > 0 && (
         <VStack gap={3}>
-          <Selector
-            label={t("sttEngine")}
-            labelTooltip={t("speechHint")}
-            value={sttEngineId}
-            onChange={(val) => {
-              if (
-                val === "stt-kotoba-whisper" ||
-                val === "stt-whisperx"
-              ) {
-                markManualEdit();
-                setSttEngineId(val);
-              }
-            }}
-            options={STT_ENGINE_OPTIONS}
-            size="sm"
-          />
-          {missingActiveEngines.some(engine => engine.id === sttEngineId) && (
+          {engineSelector}
+          {mac && (
+            <Text type="supporting" color="secondary">
+              {t("macSpeechWeights").replace("{size}", weightSize.toFixed(1))}
+            </Text>
+          )}
+          {(mac ? !engine?.installed : missingActiveEngines.some(item => item.id === sttEngineId)) && (
             <HStack gap={2} vAlign="center">
               <Text type="supporting">{t("status")} {t("required")}</Text>
-              {installButton(enginesById.get(sttEngineId))}
+              {installButton(engine)}
             </HStack>
           )}
           <HStack gap={2}>
@@ -81,7 +106,8 @@ export function SubtitleSettings({
                 label={t("sourceLang")}
                 value={sourceLanguage}
                 onChange={manualChange(setSourceLanguage)}
-                placeholder="ja"
+                isDisabled={japaneseOnly}
+                placeholder={mac && !japaneseOnly ? "auto" : "ja"}
                 size="sm"
               />
             </StackItem>
@@ -95,7 +121,7 @@ export function SubtitleSettings({
               />
             </StackItem>
           </HStack>
-          {showDeveloperOptions && (
+          {!mac && showDeveloperOptions && (
             <Switch
               label={t("dryStt")}
               labelTooltip={t("dryHint")}
@@ -160,11 +186,11 @@ export function SubtitleSettings({
             <VStack gap={2}>
               <Banner
                 status="warning"
-                title="Remote translation blocked in Private Mode"
-                description={batch.length > 1 ? t("privateBatch") : "Allow this destination for one job only: " + (remoteOrigin ?? "Invalid HTTPS origin")}
+                title={t("privateRemoteBlocked")}
+                description={batch.length > 1 ? t("privateBatch") : t("privateDestination").replace("{origin}", remoteOrigin ?? t("invalidDestination"))}
               />
               <Switch
-                label="Allow Remote Translation for This Job Only (Not Saved)"
+                label={t("approveRemoteOnce")}
                 value={!!approval}
                 isDisabled={!remoteOrigin || batch.length > 1 || !sourcePath.trim() || isSubmittingJob}
                 onChange={enabled => setRemoteApproval(enabled && remoteOrigin ? {
@@ -196,20 +222,7 @@ export function SubtitleSettings({
             labelSpacing="spread"
             size="sm"
           />
-          <Switch
-            label={t("softMux")}
-            description={
-              activeStageOrder.length === 0
-                ? t("softMuxDisabledDesc")
-                : t("softMuxEnabledDesc")
-            }
-            value={softMux}
-            isDisabled={activeStageOrder.length === 0}
-            onChange={manualChange(setSoftMux)}
-            labelPosition="start"
-            labelSpacing="spread"
-            size="sm"
-          />
+          {muxSwitch}
         </VStack>
       )}
     </VStack>

@@ -1,5 +1,6 @@
 """Apache-2.0 FlashVSR+ video upscaler (IPC v1)."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -9,6 +10,11 @@ import math
 import seedvr2_runner as video
 
 ENGINE_ID = "upscale-flashvsr-plus"
+APPLE = os.environ.get("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+if APPLE:
+    # Bound this isolated worker before any model dependencies import torch.
+    os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "1.0"
+    os.environ["PYTORCH_MPS_LOW_WATERMARK_RATIO"] = "0.9"
 MODEL_URL = "https://huggingface.co/ruchangyao/FlashVSR_plus/resolve/1168fe35adad72cd7d4d51a0289591d6b0186f3e/"
 PROMPT_URL = "https://raw.githubusercontent.com/OpenImagingLab/FlashVSR_Plus/b515ffc6dba57fdc9ad84c66cadd87d05f27590a/prompt_tensor/posi_prompt.pth"
 
@@ -16,6 +22,13 @@ PROMPT_URL = "https://raw.githubusercontent.com/OpenImagingLab/FlashVSR_Plus/b51
 def parse_request(spec):
     request = video.parse_video_request(spec, {})
     params = spec["params"]
+    if APPLE:
+        if params.get("device", "auto") not in ("auto", "mps"):
+            raise video.EngineFailure("UNSUPPORTED", "FlashVSR+ requires Apple MPS on macOS")
+        if request["attention"] != "sdpa":
+            raise video.EngineFailure("UNSUPPORTED", "FlashVSR+ on Apple MPS requires SDPA")
+        if request["output"].suffix.lower() != ".mkv":
+            raise video.EngineFailure("UNSUPPORTED", "Use an MKV intermediate and VideoToolbox for export")
     mode = params.get("mode", "tiny")
     if mode not in ("tiny", "tiny-long", "full"):
         video._invalid("params.mode must be tiny, tiny-long or full")
@@ -79,19 +92,31 @@ def build_upscaler(request, modules, model):
         from flashvsr_plus import (
             InferenceRequest, ModelPaths, build_inference_pipeline, stream_config_for_mode,
         )
+        if APPLE:
+            from apple_mps import require_mps
+            from apple_flashvsr import infer_tile
     except ImportError as error:
         raise video.EngineFailure("UNSUPPORTED", f"missing FlashVSR+ dependency: {error.name}") from error
-    if not torch.cuda.is_available():
-        raise video.EngineFailure("UNSUPPORTED", "FlashVSR+ requires CUDA")
-
     root, preset, decoder = model
     full = request["mode"] == "full"
-    kernel = "triton_block_sparse" if request["attention"] == "flash_attn" else "sdpa"
-    config = stream_config_for_mode(
-        preset, device="cuda:0", attn_kernel=kernel,
-        offload_original_cache=request["mode"] == "tiny-long",
-        color_correction=request["color_fix"],
-    )
+    if APPLE:
+        device = require_mps(torch, "mps", video.EngineFailure)
+        config = stream_config_for_mode(
+            preset, device=str(device), attn_kernel="sdpa", cache_offload_mode="never",
+            tiny_decoder_channels_last=False, color_correction=request["color_fix"],
+        )
+        config.stream_cache_pin_memory = False
+        # Tiles are already bounded here. The upstream VAE tiler blends on the CPU.
+        config.decoder.tiled = False
+    else:
+        if not torch.cuda.is_available():
+            raise video.EngineFailure("UNSUPPORTED", "FlashVSR+ requires CUDA")
+        kernel = "triton_block_sparse" if request["attention"] == "flash_attn" else "sdpa"
+        config = stream_config_for_mode(
+            preset, device="cuda:0", attn_kernel=kernel,
+            offload_original_cache=request["mode"] == "tiny-long",
+            color_correction=request["color_fix"],
+        )
     config.sparse_topk_ratio = request["sparse_ratio"]
     config.sparse_local_range = request["local_range"]
     if full:
@@ -119,11 +144,19 @@ def build_upscaler(request, modules, model):
                 h, w = tile.shape[1:3]
                 # DiT windows span 8 latent cells at 16 pixels per cell.
                 padded = numpy.pad(tile, ((0, 0), (0, -h % 128), (0, -w % 128), (0, 0)), mode="edge")
-                tensor = torch.from_numpy(padded).permute(3, 0, 1, 2).unsqueeze(0).float()
-                result = pipeline.infer(InferenceRequest(lq_video=tensor.div_(127.5).sub_(1)))
-                if result.video is None or result.frames != len(frames):
-                    raise video.EngineFailure("ENGINE_CRASH", "FlashVSR+ returned an unexpected frame count")
-                rgb = result.video[0, :, :, :h, :w].permute(1, 2, 3, 0).float().cpu().numpy()
+                tensor = torch.from_numpy(padded).permute(3, 0, 1, 2).unsqueeze(0)
+                if APPLE:
+                    prediction = infer_tile(pipeline, tensor, device, session.cancelled)
+                    if prediction is None:
+                        return None
+                    if prediction.shape != tensor.shape:
+                        raise video.EngineFailure("ENGINE_CRASH", "FlashVSR+ returned an unexpected tile shape")
+                else:
+                    result = pipeline.infer(InferenceRequest(lq_video=tensor.float().div_(127.5).sub_(1)))
+                    prediction = result.video
+                    if prediction is None or result.frames != len(frames):
+                        raise video.EngineFailure("ENGINE_CRASH", "FlashVSR+ returned an unexpected frame count")
+                rgb = prediction[0, :, :, :h, :w].permute(1, 2, 3, 0).float().cpu().numpy()
                 output[:, rows, cols] += (rgb + 1) * 127.5 * (wy[:, None] * wx[None, :])[..., None]
         return numpy.clip(output + 0.5, 0, 255).astype(numpy.uint8)
 

@@ -1,9 +1,21 @@
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
+#[cfg(windows)]
 use std::process::Command;
 use zip::write::SimpleFileOptions;
 
 const TAG: &str = "v9.0.0";
+
+// The portable updater refuses symlinks anywhere in the path, including
+// macOS's /var -> private/var alias. Keep that production check intact.
+fn fixture_directory() -> tempfile::TempDir {
+    #[cfg(target_os = "macos")]
+    let directory = std::env::temp_dir().canonicalize().unwrap();
+    #[cfg(not(target_os = "macos"))]
+    let directory = std::env::temp_dir();
+    tempfile::tempdir_in(directory).unwrap()
+}
+
 fn entry(path: &str, data: &[u8]) -> Entry {
     Entry {
         path: path.into(),
@@ -97,7 +109,7 @@ fn zip_policy_rejects_unsafe_names_and_collisions() {
     ] {
         assert!(!path_ok(path), "{path}");
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = fixture_directory();
     let (mut m, mut bytes) = package(&[EXE, "engines/A", "engines/a"]);
     assert!(extract(&bytes, &m, &tmp.path().join("case")).is_err());
     while let Some(i) = bytes.windows(9).position(|w| w == b"engines/A") {
@@ -109,7 +121,7 @@ fn zip_policy_rejects_unsafe_names_and_collisions() {
 
 #[test]
 fn zip_hash_attributes_and_contents_are_bound_to_manifest() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = fixture_directory();
     let (mut m, bytes) = package(&[EXE, "engines/test"]);
     extract(&bytes, &m, &tmp.path().join("good")).unwrap();
     assert!(extract(&bytes[1..], &m, tmp.path()).is_err());
@@ -130,7 +142,7 @@ fn zip_hash_attributes_and_contents_are_bound_to_manifest() {
 
 #[test]
 fn user_modifications_and_new_path_collisions_block() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = fixture_directory();
     let root = tmp.path();
     let old = [entry("README.md", b"old")];
     create(&root.join("README.md"), b"edit").unwrap();
@@ -150,7 +162,7 @@ fn user_modifications_and_new_path_collisions_block() {
 #[cfg(windows)]
 #[test]
 fn windows_junction_is_not_a_distribution_directory() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = fixture_directory();
     let root = tmp.path();
     fs::create_dir(root.join("real")).unwrap();
     let status = Command::new("powershell.exe")
@@ -183,7 +195,7 @@ fn private_and_development_builds_cannot_apply() {
 #[test]
 fn windows_health_commit_rollback_partial_and_hung_child() {
     use std::time::Instant;
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = fixture_directory();
     let base = tmp.path();
     let src = base.join("mock.rs");
     fs::write(
@@ -372,7 +384,7 @@ fn windows_parent_handoff_verifies_staged_release_before_exit() {
         }
         panic!("helper did not acknowledge parent")
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = fixture_directory();
     let base = tmp.path();
     let root = base.join("install");
     for (path, _, _) in OWNED {
@@ -486,7 +498,7 @@ fn interrupted_install_never_starts_mixed_adapters() {
         }
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = fixture_directory();
     let root = tmp.path().join("install");
     for (path, _, _) in OWNED {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -516,6 +528,28 @@ fn interrupted_install_never_starts_mixed_adapters() {
 
 #[test]
 fn interrupted_restore_requires_signed_order_backup_and_ownership() {
+    // This fixture drops an exclusive lock and immediately tries to reacquire
+    // it. Run in isolation on macOS so a parallel test spawning a child cannot
+    // temporarily hold an inherited descriptor across that transition.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("HINOMO_PORTABLE_RESTORE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "portable::tests::interrupted_restore_requires_signed_order_backup_and_ownership",
+                "--nocapture",
+            ])
+            .env("HINOMO_PORTABLE_RESTORE_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let key = SigningKey::from_bytes(
         &ring::rand::generate(&ring::rand::SystemRandom::new())
             .unwrap()
@@ -523,7 +557,7 @@ fn interrupted_restore_requires_signed_order_backup_and_ownership() {
     );
     let trusted = BTreeMap::from([("ci".into(), hex(key.verifying_key().as_bytes()))]);
     for fault in ["backup", "journal", "changed", "signature", "none"] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fixture_directory();
         let root = tmp.path().join("install");
         let home = tmp.path().join("journal");
         for (path, _, _) in OWNED {
@@ -586,7 +620,10 @@ fn interrupted_restore_requires_signed_order_backup_and_ownership() {
             assert_eq!(journal.rejected.as_deref(), Some(TAG));
             ownership(&root, &owned, &[]).unwrap();
         } else {
-            assert!(matches!(result, Err(Recovery)));
+            assert!(
+                matches!(result, Err(Recovery)),
+                "expected recovery for {fault}, got {result:?}"
+            );
             assert_eq!(journal.phase, Phase::RecoveryRequired);
             assert!(tx.dir().join("backup").is_dir());
             assert_eq!(fs::read(root.join(&paths[10])).unwrap(), b"new");
@@ -646,7 +683,7 @@ fn pending_health_requires_helper_target_and_commit() {
         return;
     }
     for fail in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fixture_directory();
         let root = tmp.path().join("install");
         let local = tmp.path().join("local");
         let home = local
@@ -712,7 +749,7 @@ fn moved_install_blocks_incomplete_updates_and_accepts_verified_completion() {
         return;
     }
     for phase in [Applying, RecoveryRequired, Committed, RolledBack] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fixture_directory();
         let root = tmp.path().join("install");
         let local = tmp.path().join("local");
         let home = local
@@ -790,7 +827,7 @@ fn moved_install_blocks_incomplete_updates_and_accepts_verified_completion() {
 
 #[test]
 fn pending_marker_must_match_the_journal_and_never_replace_user_files() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = fixture_directory();
     let root = tmp.path().join("install");
     let home = tmp.path().join("journal");
     let marker = root.join(transaction::MARKER);

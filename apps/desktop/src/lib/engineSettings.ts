@@ -1,4 +1,5 @@
 import type { EngineCatalogItem, EnginePaths, EnginePathView, Stage } from "./types.ts";
+import type { MessageKey } from "./i18n.ts";
 
 export type CategoryKey = "all" | Stage | "translation_profiles" | "term_dictionaries";
 export type SettingsTarget = Pick<EngineCatalogItem, "id" | "stage"> | "translation_profiles";
@@ -10,11 +11,11 @@ export function settingsDestination(previous: CategoryKey, target?: SettingsTarg
   return { category: target.stage, engineId: target.id };
 }
 
-export function installCandidates<T extends Pick<EngineCatalogItem, "installed" | "stage">>(
+export function installCandidates<T extends Pick<EngineCatalogItem, "installed" | "stage" | "unavailable_reason">>(
   active: T[], action: "job" | "preview", loaded: boolean, desktop: boolean
 ): T[] {
   if (!loaded || !desktop) return [];
-  return active.filter(engine => !engine.installed &&
+  return active.filter(engine => !engine.installed && engine.unavailable_reason !== "insufficient_unified_memory" &&
     (action === "job" || engine.stage !== "speech_recognition"));
 }
 
@@ -39,6 +40,25 @@ export function installationCounts(engines: Pick<EngineCatalogItem, "byob" | "in
     registered: optional.filter(engine => engine.installed).length,
     optional: optional.length,
   };
+}
+
+export function engineInstallToast(
+  engine: Pick<EngineCatalogItem, "id" | "display_name">,
+  t: (key: MessageKey) => string,
+  result: { ok: true } | { ok: false; error: unknown },
+) {
+  // A successful retry replaces any earlier error for this engine only.
+  const uniqueID = `install-${engine.id}`;
+  if (!result.ok) {
+    const message = result.error instanceof Error ? result.error.message : String(result.error);
+    // The Tauri install command serializes InstallerError::Cancelled as this exact string.
+    if (message !== "installation cancelled") {
+      return { uniqueID, body: message, type: "error" as const, isAutoHide: false };
+    }
+  }
+  const body = t(result.ok ? "engineInstallComplete" : "engineInstallCancelled")
+    .replace("{engine}", engine.display_name);
+  return { uniqueID, body, type: "info" as const, isAutoHide: true };
 }
 
 export function withEngineFolder(paths: EnginePaths, field: keyof EnginePaths, folder: string | null): EnginePaths {

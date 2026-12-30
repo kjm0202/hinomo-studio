@@ -8,7 +8,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::installer::sources::{PRO_REV, SEED_REV};
+use crate::installer::sources::{DIFFU_REV, PRO_REV, SEED_REV};
 
 struct Repo {
     name: &'static str,
@@ -42,9 +42,33 @@ const REPOS: &[Repo] = &[
         rev: "b515ffc6dba57fdc9ad84c66cadd87d05f27590a",
     },
 ];
+const MAC_REPOS: &[Repo] = &[
+    Repo {
+        name: "treehog2/kukkiri",
+        ids: &["mosaic-kukkiri-kiyo-v4", "mosaic-kukkiri-kiyo-ltx-v12"],
+        branch: "main",
+        rev: "22c3928ffd0562c3400c0b6467c95f126c0d35a0",
+    },
+    Repo {
+        name: "lixiaowen-xw/DiffuEraser",
+        ids: &["watermark-diffueraser"],
+        branch: "HEAD",
+        rev: DIFFU_REV,
+    },
+];
+
+fn platform_repos() -> &'static [Repo] {
+    if cfg!(target_os = "macos") {
+        MAC_REPOS
+    } else {
+        REPOS
+    }
+}
+
 pub(crate) fn pinned(id: &str) -> Option<&'static str> {
-    REPOS
+    platform_repos()
         .iter()
+        .chain(REPOS)
         .find(|repo| repo.ids.contains(&id))
         .map(|repo| repo.rev)
 }
@@ -297,7 +321,7 @@ impl Cache {
 
     fn report(&self, offline: bool) -> Report {
         let mut engines = BTreeMap::new();
-        for repo in REPOS {
+        for repo in platform_repos() {
             let empty = Entry::default();
             let entry = self.repos.get(repo.name).unwrap_or(&empty);
             for &id in repo.ids {
@@ -340,7 +364,7 @@ impl Cache {
             return false;
         }
         let mut changed = false;
-        for repo in REPOS {
+        for repo in platform_repos() {
             let entry = self.repos.entry(repo.name.into()).or_default();
             if !manual
                 && entry.checked_at_unix_secs > 0
@@ -645,7 +669,7 @@ pub async fn dismiss(data: &Path, id: &str, rev: &str) -> Result<Report, Install
 }
 
 pub fn change_url(id: &str, rev: &str) -> Option<String> {
-    REPOS
+    platform_repos()
         .iter()
         .find(|r| r.ids.contains(&id) && valid_rev(rev))
         .map(|r| changes(r, rev))
@@ -655,6 +679,29 @@ pub fn change_url(id: &str, rev: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[test]
+    fn mac_revision_matches_both_frozen_installation_files() {
+        for id in MAC_REPOS[0].ids {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../engines")
+                .join(id)
+                .join("macos-arm64");
+            let manifest = fs::read_to_string(root.join("pyproject.toml")).unwrap();
+            let lock = fs::read_to_string(root.join("uv.lock")).unwrap();
+            for text in [&manifest, &lock] {
+                assert!(text.contains(MAC_REPOS[0].rev));
+                assert!(!text.contains("cu130"));
+            }
+            // Upstream lists an optional nvidia-ml-py GUI extra in its metadata.
+            // Check the resolved packages that uv actually installs for the CLI.
+            let resolved: toml::Value = toml::from_str(&lock).unwrap();
+            let packages = resolved["package"].as_array().unwrap();
+            assert!(packages
+                .iter()
+                .all(|package| !package["name"].as_str().unwrap().starts_with("nvidia-")));
+        }
+    }
+
     struct Mock {
         calls: AtomicUsize,
         fail: bool,
@@ -997,7 +1044,10 @@ body",
         assert!(provider.privacy.token(false, false).is_cancelled());
         let manual = provider.privacy.token(true, true);
         assert!(cache.refresh(&provider, 2, &manual, true, false).await);
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            1 + platform_repos().len()
+        );
         provider.privacy.set_private(false);
         assert!(auto.is_cancelled());
         assert!(!provider.privacy.token(false, false).is_cancelled());
@@ -1024,13 +1074,24 @@ body",
         assert!(!cache.refresh(&mock, 1, &manual, true, true).await);
         assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
         assert!(cache.refresh(&mock, 1, &manual, true, false).await);
-        assert_eq!(mock.calls.load(Ordering::SeqCst), 4);
-        assert_eq!(cache.report(false).engines.len(), 6);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), platform_repos().len());
+        assert_eq!(
+            cache.report(false).engines.len(),
+            if cfg!(target_os = "macos") { 3 } else { 6 }
+        );
         assert!(!cache.refresh(&mock, TTL, &auto, false, false).await);
         assert!(cache.refresh(&mock, TTL + 1, &auto, false, false).await);
-        assert_eq!(mock.calls.load(Ordering::SeqCst), 8);
-        let id = "upscale-seedvr2-3b";
+        assert_eq!(
+            mock.calls.load(Ordering::SeqCst),
+            2 * platform_repos().len()
+        );
+        let id = if cfg!(target_os = "macos") {
+            "mosaic-kukkiri-kiyo-v4"
+        } else {
+            "upscale-seedvr2-3b"
+        };
         assert_eq!(cache.report(false).engines[id].summary, "message");
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             cache.report(false).engines["watermark-propainterx"].status,
             "up_to_date"
@@ -1045,6 +1106,7 @@ body",
         set_auto(data, false).await.unwrap();
         cache = Cache::load(data).unwrap();
         assert_eq!(cache.report(false).engines[id].status, "dismissed");
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             cache.report(false).engines["upscale-seedvr2-7b"].status,
             "update_available_unverified"

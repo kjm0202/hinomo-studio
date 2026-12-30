@@ -1,0 +1,11 @@
+{
+  "detector.safetensors": "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327",
+  "detector.json": "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429",
+  "restorer.safetensors": "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766",
+  "shared/ltx-2.5-22b-distilled/ltx-transformer.safetensors": "43e7d04bb8778f608971062a01217f75e638fe2b9f49505fbcd8e9f0986bfb09",
+  "shared/ltx-2.5-22b-distilled/ltx-vae.safetensors": "685b06ee3d9b2039647698fc4ea33175112462fc374e2777312c907897dfce8d",
+  "shared/ltx-2.5-22b-distilled/ltx-prompt.safetensors": "46f8652e075d12b501f6a21bda80e373dd956aa0f1ce897ca0c82ff7b21af511",
+  "ltx-v1.2-lora.safetensors": "78a98c2f09f7069ada663d5105ec0a8a6b6896d002cf65026b3e723efa3c23b4",
+  "detectors/detector-v2/detector.safetensors": "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4",
+  "detectors/detector-v2/detector.json": "8243d669afe2c1930f6f78347c1071aefe81cdf7c4196c229ffbfd3d991029a8"
+}

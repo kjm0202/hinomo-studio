@@ -1,5 +1,5 @@
-use super::SchedulerError;
-use crate::supervisor::{AttemptReport, Supervisor};
+use super::{ComputeBackend, SchedulerError};
+use crate::supervisor::{AttemptReport, RecoveryError, Supervisor, SupervisorError};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -107,13 +107,19 @@ impl GpuGate {
     pub(super) fn accept_attempt(
         &self,
         workspace: &Path,
-        report: Result<AttemptReport, crate::supervisor::SupervisorError>,
+        report: Result<AttemptReport, SupervisorError>,
+        backend: ComputeBackend,
     ) -> Result<AttemptReport, SchedulerError> {
         match report {
             Ok(report) if report.tree_terminated => Ok(report),
-            Ok(_) | Err(crate::supervisor::SupervisorError::TreeTermination) => {
+            Ok(_) | Err(SupervisorError::TreeTermination) => {
                 self.block_tree(workspace);
                 Err(SchedulerError::GpuUnavailable)
+            }
+            Err(SupervisorError::Gpu(RecoveryError::Timeout))
+                if backend == ComputeBackend::AppleMps =>
+            {
+                Err(SchedulerError::AppleMemoryPressure)
             }
             Err(_) => Err(SchedulerError::StageFailed),
         }
@@ -204,7 +210,11 @@ impl GpuGate {
                 biased;
                 _ = cancel.cancelled() => return Err(SchedulerError::Cancelled),
                 result = supervisor.check_available(1) => {
-                    if !matches!(result, Ok(Some(_))) {
+                    // A healthy unified-memory device has no discrete VRAM reading.
+                    if supervisor.backend() == ComputeBackend::AppleMps && result == Err(RecoveryError::Timeout) {
+                        return Err(SchedulerError::AppleMemoryPressure);
+                    }
+                    if result.is_err() {
                         return Err(SchedulerError::GpuUnavailable);
                     }
                 }

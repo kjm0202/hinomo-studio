@@ -8,10 +8,12 @@ import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every n
 
 import json  # noqa: E402
 import math  # noqa: E402
+import os  # noqa: E402
 import re  # noqa: E402
 from contextlib import contextmanager, redirect_stderr, redirect_stdout  # noqa: E402
 
-DEVICES = ("auto", "cuda", "cpu")
+APPLE = os.environ.get("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+DEVICES = ("auto", "mps") if APPLE else ("auto", "cuda", "cpu")
 COMPUTE_TYPES = ("float16", "int8", "int8_float16", "float32", "default")
 VAD_METHODS = ("silero", "pyannote")
 DEFAULT_MODEL_ID = "large-v3"
@@ -64,9 +66,9 @@ def parse_request(spec):
     if type(diarize) is not bool:
         _invalid("params.diarize must be a boolean")
 
-    device = params.get("device", DEFAULT_DEVICE)
+    device = params.get("device", "mps" if APPLE else DEFAULT_DEVICE)
     if device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto or mps" if APPLE else "params.device must be auto, cuda or cpu")
 
     compute_type = params.get("compute_type", DEFAULT_COMPUTE_TYPE)
     if compute_type not in COMPUTE_TYPES:
@@ -81,6 +83,18 @@ def parse_request(spec):
     if not isinstance(model_id, str) or not model_id.strip():
         _invalid("params.model_id must be a non-empty string")
     model_id = model_id.strip()
+    if APPLE:
+        language = language.lower()
+        if not re.fullmatch(r"[a-z]{2,3}|auto", language):
+            _invalid("Use a Whisper language code or auto")
+        if (model_id, compute_type) != ("large-v3", "float16"):
+            raise EngineFailure("UNSUPPORTED", "Apple WhisperX requires large-v3 FP16")
+        if diarize or vad_method != "silero":
+            raise EngineFailure("UNSUPPORTED", "Apple WhisperX requires Silero VAD without diarization")
+        if type(params.get("allow_download", True)) is not bool:
+            _invalid("params.allow_download must be a boolean")
+        if params.get("model_path") is not None:
+            _invalid("Apple WhisperX uses verified model files in the application data directory")
 
     dry_run = params.get("dry_run_stt", False)
     if type(dry_run) is not bool:
@@ -99,6 +113,8 @@ def parse_request(spec):
         "compute_type": compute_type,
         "language": language,
         "model_id": model_id,
+        "private_mode": spec.get("private_mode", False),
+        "allow_download": params.get("allow_download", True),
         "dry_run": dry_run,
         "dry_run_delay_ms": dry_run_delay_ms,
         "clip_range": spec.get("clip_range"),
@@ -167,6 +183,10 @@ def build_synthetic_cues(duration_ms, language):
 
 
 def extract_mono_audio(av, numpy, source, clip_range):
+    if APPLE and clip_range:
+        from apple_mps import extract_audio_clip
+        return extract_audio_clip(av, numpy, source, clip_range, TARGET_SAMPLE_RATE, EngineFailure)
+
     start_s = clip_range["start_ms"] / 1000.0 if clip_range else 0.0
     end_s = clip_range["end_ms"] / 1000.0 if clip_range else math.inf
     try:
@@ -185,6 +205,7 @@ def extract_mono_audio(av, numpy, source, clip_range):
             rate=TARGET_SAMPLE_RATE,
         )
         chunks = []
+
         for frame in container.decode(stream):
             moment = frame.time if frame.time is not None else start_s
             if moment + (frame.samples / float(frame.sample_rate or TARGET_SAMPLE_RATE)) < start_s:
@@ -192,11 +213,9 @@ def extract_mono_audio(av, numpy, source, clip_range):
             if moment >= end_s:
                 break
             for resampled in resampler.resample(frame):
-                array = resampled.to_ndarray()
-                chunks.append(array[0].astype(numpy.float32, copy=True))
+                chunks.append(resampled.to_ndarray()[0].astype(numpy.float32, copy=True))
         for resampled in resampler.resample(None):
-            array = resampled.to_ndarray()
-            chunks.append(array[0].astype(numpy.float32, copy=True))
+            chunks.append(resampled.to_ndarray()[0].astype(numpy.float32, copy=True))
     if not chunks:
         _invalid("no audio samples fall inside the requested range")
     return numpy.concatenate(chunks)
@@ -371,6 +390,16 @@ def run(session, request):
     try:
         if request["dry_run"]:
             finished = run_dry(session, request, av)
+        elif APPLE:
+            sys.path.insert(0, str(Path(__file__).resolve().parent / "macos-arm64"))
+            from whisperx_mps import transcribe
+
+            audio = extract_mono_audio(av, numpy, request["source"], request["clip_range"])
+            track = transcribe(session, request, audio, EngineFailure)
+            if track is not None and not session.cancelled.is_set():
+                language, cues = track
+                write_track_json(request["output"], language, cues)
+                finished = True
         else:
             finished = run_whisperx(session, request, av, numpy)
     finally:
@@ -398,9 +427,13 @@ def main():
     except Exception as error:
         if is_out_of_memory(error):
             torch = sys.modules.get("torch")
-            if torch is not None and torch.cuda.is_available():
+            if APPLE and torch is not None and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+            elif not APPLE and torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
             session.error("OOM", "out of memory during transcription")
+        elif APPLE and isinstance(error, NotImplementedError):
+            session.error("UNSUPPORTED", "An operation is unavailable on Apple MPS")
         elif type(error).__module__.startswith("av") and type(error).__name__ == "InvalidDataError":
             session.error("INVALID_INPUT", "source media is corrupt")
         else:

@@ -22,7 +22,7 @@ import { NumberInput } from "@astryxdesign/core/NumberInput";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Slider } from "@astryxdesign/core/Slider";
 import { MaskEditorCanvas, SplitCompareCanvas } from "../../components/MediaCanvas";
-import { previewDisabled } from "./selectors";
+import { previewButtonState } from "./selectors";
 import type { WorkbenchJobs } from "./useWorkbenchJobs";
 import type { WorkbenchActions } from "./useWorkbenchActions";
 
@@ -149,8 +149,8 @@ export function MediaSource({
               )}
             </VStack>
 
+            {!source.maskReadOnly && <>
             <Divider />
-
             <VStack gap={2}>
               <HStack hAlign="between" vAlign="center">
                 <Heading level={4} accessibilityLevel={3}>
@@ -230,6 +230,7 @@ export function MediaSource({
                 ))}
               </List>
             </VStack>
+            </>}
           </VStack>
         </LayoutPanel>
       )}
@@ -265,6 +266,7 @@ export function Preview({
     isRunningPreview, previewProgress, centerMode, setCenterMode, enginesById, durationMs,
     handleAddMaskRegion,
   } = preview;
+  const previewButton = previewButtonState(isRunningPreview, hasRunningJob, preview.needsVideoStage, preview.blockReason);
 
   return (
     <StackItem
@@ -310,7 +312,7 @@ export function Preview({
             size="sm"
           >
             <SegmentedControlItem
-              label={t("editor")}
+              label={t(preview.maskReadOnly ? "source" : "editor")}
               value="mask"
             />
             <SegmentedControlItem
@@ -341,12 +343,8 @@ export function Preview({
               variant="secondary"
               icon={<Icon icon={EyeIcon} size="xsm" />}
               isLoading={isRunningPreview}
-              isDisabled={previewDisabled(isRunningPreview, hasRunningJob)}
-              tooltip={
-                hasRunningJob
-                  ? t("busy")
-                  : undefined
-              }
+              isDisabled={previewButton.disabled}
+              tooltip={previewButton.reason && t(previewButton.reason)}
               onClick={() => void handleRunPreviewSample()}
             />
           </HStack>
@@ -356,13 +354,14 @@ export function Preview({
           <Banner
             status="info"
             title={t("private")}
-            description={t("privacy")}
+            description={t(preview.mac ? "macPrivate" : "privacy")}
           />
         )}
 
         {centerMode === "mask" ? (
           <VStack gap={3}>
             <MaskEditorCanvas
+              readOnly={preview.maskReadOnly}
               frameDataUrl={frameDataUrl}
               maskRegions={maskRegions}
               keepZones={keepZones}

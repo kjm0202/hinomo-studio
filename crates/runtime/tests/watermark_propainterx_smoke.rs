@@ -177,6 +177,10 @@ assert numpy.array_equal(src_frames[5][48:57,105:116], out_frames[5][48:57,105:1
 
 #[tokio::test]
 async fn invalid_input_and_offline_guards_precede_video_decode() {
+    // This adapter rejects symlinked model roots. Resolve macOS's /var alias.
+    #[cfg(target_os = "macos")]
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    #[cfg(not(target_os = "macos"))]
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("dummy.mkv");
     fs::write(&source, b"undecodable").unwrap();

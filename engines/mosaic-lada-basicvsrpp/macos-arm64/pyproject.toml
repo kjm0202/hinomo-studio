@@ -1,0 +1,14 @@
+[project]
+name = "hinomo-mosaic-lada-basicvsrpp-macos"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "lada @ https://github.com/ladaapp/lada/archive/20cb34a20a83c72c87a991d2c949032c70085b16.zip",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
+    "opencv-python==4.12.0.88",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]

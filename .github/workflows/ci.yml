@@ -185,6 +185,51 @@ jobs:
       - name: Desktop release build with custom protocol
         run: cargo build -p hinomo-desktop --release --locked --features custom-protocol
 
+  verify-macos:
+    runs-on: macos-latest
+    env:
+      HINOMO_STRICT_TESTS: '1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare native test tools
+        run: |
+          test "$(uname -m)" = arm64
+          xcrun --sdk macosx --show-sdk-version
+          if ! command -v ffmpeg || ! command -v ffprobe; then brew install ffmpeg; fi
+          python -m pip install av opencv-python-headless numpy pillow
+          echo "HINOMO_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+      - name: Check adapters and runtime without GPU access
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          python -B -m unittest discover -s engines/sdk -p "test_*.py" -v
+          python -B -m unittest discover -s engines/mosaic-lada-basicvsrpp -p "test_*.py" -v
+          python -B -m unittest discover -s engines/stt-whisperx/macos-arm64 -p "test_*.py" -v
+          python -B scripts/test-build-macos.py -v
+          python -B tests/fixtures/mock_engine.py
+          python scripts/test-macos.py
+      - name: Test the desktop UI
+        working-directory: apps/desktop
+        run: npm ci && npm test
+      - name: Verify the local arm64 app and disk image
+        run: python scripts/build-macos.py
+
   verify-portable-zip:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.run_portable_zip)
     runs-on: windows-latest

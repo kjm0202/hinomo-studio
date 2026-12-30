@@ -96,6 +96,7 @@ export function buildNormalizedMaskRegion(
 }
 
 interface MaskEditorCanvasProps {
+  readOnly?: boolean;
   frameDataUrl: string | null;
   maskRegions: NormalizedMaskRegion[];
   keepZones: NormalizedMaskRegion[];
@@ -106,6 +107,7 @@ interface MaskEditorCanvasProps {
 }
 
 export function MaskEditorCanvas({
+  readOnly = false,
   frameDataUrl,
   maskRegions,
   keepZones,
@@ -199,7 +201,7 @@ export function MaskEditorCanvas({
             alt={t("frameImage")}
             style={canvasStyles.frameImage}
           />
-          <svg
+          {!readOnly && <svg
             ref={svgRef}
             viewBox="0 0 1 1"
             preserveAspectRatio="none"
@@ -251,12 +253,12 @@ export function MaskEditorCanvas({
                 strokeWidth={2}
               />
             )}
-          </svg>
+          </svg>}
         </Stack>
       </Card>
-      <Text type="supporting" color="secondary">
+      {!readOnly && <Text type="supporting" color="secondary">
         {t(keepMode ? "keep" : "mask")} · {t("draw")}
-      </Text>
+      </Text>}
     </VStack>
   );
 }

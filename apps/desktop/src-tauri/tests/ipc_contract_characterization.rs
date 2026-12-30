@@ -352,7 +352,7 @@ async fn verify_private_events(configure: impl Fn(&AppRuntime, &Path)) {
             json!({
                 "id":initial.id,"source_media":"[private]","output_directory":out,"state":"running","phase":"queued",
                 "completed":0,"total":1,"message":null,"outputs":[],"untranslated_count":0,"private_mode":true,
-                "codec":"hevc","failure":null,"stage_order":["watermark_removal"],"completed_stages":[],"resumable":false,"run_generation":1
+                "codec":if cfg!(target_os = "macos") { "h264" } else { "hevc" },"failure":null,"stage_order":["watermark_removal"],"completed_stages":[],"resumable":false,"run_generation":1
             })
         );
         let mut requested = false;

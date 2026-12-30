@@ -7,11 +7,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
 
 import math  # noqa: E402
+import os  # noqa: E402
 import time  # noqa: E402
-from fractions import Fraction  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
-DEVICES = ("auto", "cuda", "cpu")
+APPLE = os.environ.get("HINOMO_COMPUTE_BACKEND") == "apple_mps"
+DEVICES = ("auto", "mps") if APPLE else ("auto", "cuda", "cpu")
+LAMA_URL = "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt"
 DEFAULT_CROP_PADDING = 64
 PROGRESS_INTERVAL_SECONDS = 0.25
 PROGRESS_MESSAGE = "inpaint frames"
@@ -60,7 +62,12 @@ def parse_request(spec):
         _invalid("params.crop_padding must be a non-negative integer")
     device = params.get("device", "auto")
     if device not in DEVICES:
-        _invalid("params.device must be auto, cuda or cpu")
+        _invalid("params.device must be auto or mps" if APPLE else "params.device must be auto, cuda or cpu")
+    if APPLE and output.suffix.lower() != ".mkv":
+        _invalid("Apple MPS requires a lossless MKV checkpoint")
+    allow_download = params.get("allow_download", True)
+    if type(allow_download) is not bool:
+        _invalid("params.allow_download must be a boolean")
     dry_run = params.get("dry_run_inpaint", False)
     if type(dry_run) is not bool:
         _invalid("params.dry_run_inpaint must be a boolean")
@@ -71,6 +78,8 @@ def parse_request(spec):
         "padding": padding,
         "device": device,
         "dry_run": dry_run,
+        "private_mode": bool(spec.get("private_mode", False)),
+        "allow_download": allow_download,
         "clip_range": spec.get("clip_range"),
     }
 
@@ -78,7 +87,8 @@ def parse_request(spec):
 def is_out_of_memory(error):
     torch = sys.modules.get("torch")
     oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
-    return isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+    return (isinstance(error, MemoryError) or (oom_type is not None and isinstance(error, oom_type))
+            or (APPLE and "mps backend out of memory" in str(error).lower()))
 
 
 def load_modules():
@@ -102,11 +112,15 @@ def build_dry_run_inpainter(cv2):
     return inpaint
 
 
-def build_lama_inpainter(device_choice, numpy):
+def build_lama_inpainter(device_choice, numpy, weights=None):
     try:
         import torch
     except ImportError as error:
         raise EngineFailure("UNSUPPORTED", "torch is not installed in the Engine environment") from error
+    if APPLE:
+        from apple_mps import load_lama, require_mps
+        device = require_mps(torch, device_choice, EngineFailure)
+        return load_lama(torch, numpy, weights, device)
     cuda_available = torch.cuda.is_available()
     if device_choice == "cuda" and not cuda_available:
         raise EngineFailure("UNSUPPORTED", "CUDA was requested but is not available")
@@ -173,12 +187,12 @@ def estimate_total(container, stream, rate, clip_range):
 
 
 def encode_frames(session, request, modules, inpaint_factory):
+    from seedvr2_runner import VideoWriter
+
     av, cv2, numpy = modules
     output = request["output"]
     codec = CODECS[output.suffix.lower()]
     clip = request["clip_range"]
-    start_seconds = clip["start_ms"] / 1000.0 if clip else 0.0
-    end_seconds = clip["end_ms"] / 1000.0 if clip else math.inf
     try:
         source = av.open(str(request["source"]))
     except (av.error.FFmpegError, OSError) as error:
@@ -198,8 +212,6 @@ def encode_frames(session, request, modules, inpaint_factory):
         if codec == "libx264":
             width, height = width - width % 2, height - height % 2
         boxes = region_boxes(request["regions"], width, height, request["padding"])
-        if clip:
-            source.seek(clip["start_ms"] * 1000, backward=True)
 
         output.parent.mkdir(parents=True, exist_ok=True)
         with av.open(str(output), "w") as sink:
@@ -212,24 +224,16 @@ def encode_frames(session, request, modules, inpaint_factory):
             else:
                 context.pix_fmt = "yuv420p"
                 context.options = {"crf": "18", "preset": "medium"}
-            time_base = Fraction(rate.denominator, rate.numerator)
-            context.time_base = time_base
+            writer = VideoWriter(sink, video, rate, APPLE and codec == "ffv1")
 
             done, last_report = 0, 0.0
-            for decoded in source.decode(stream):
-                moment = decoded.time if decoded.time is not None else start_seconds
-                if moment < start_seconds:
-                    continue
-                if moment >= end_seconds:
-                    break
+            for decoded, timing in writer.decode(source, stream, clip):
                 if session.cancelled.is_set():
                     return False
                 pixels = decoded.to_ndarray(format="rgb24")[:height, :width].copy()
                 inpaint_regions(pixels, boxes, request["padding"], inpaint, cv2, numpy)
                 frame = av.VideoFrame.from_ndarray(pixels, format="rgb24").reformat(format=context.pix_fmt)
-                frame.pts, frame.time_base = done, time_base
-                for packet in video.encode(frame):
-                    sink.mux(packet)
+                writer.write(frame, timing)
                 done += 1
                 now = time.monotonic()
                 if done == 1 or now - last_report >= PROGRESS_INTERVAL_SECONDS:
@@ -239,8 +243,7 @@ def encode_frames(session, request, modules, inpaint_factory):
                 return False
             if done == 0:
                 _invalid("no frames fall inside the requested range")
-            for packet in video.encode(None):
-                sink.mux(packet)
+            writer.finish()
         session.progress(done, done, PROGRESS_MESSAGE)
     return True
 
@@ -251,7 +254,14 @@ def run(session, request):
     if request["dry_run"]:
         factory = lambda: build_dry_run_inpainter(cv2)
     else:
-        factory = lambda: build_lama_inpainter(request["device"], numpy)
+        weights = None
+        if APPLE:
+            from apple_mps import verified_weight
+            weights = verified_weight(session, "watermark-lama", "big-lama.pt", LAMA_URL, request, EngineFailure)
+            if session.cancelled.is_set():
+                session.emit("cancelled")
+                return 0
+        factory = lambda: build_lama_inpainter(request["device"], numpy, weights)
     finished = False
     try:
         finished = encode_frames(session, request, modules, factory)

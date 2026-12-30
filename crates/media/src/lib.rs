@@ -7,7 +7,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -28,6 +28,8 @@ pub enum MediaError {
     InvalidDestination,
     #[error("invalid Output Artifact: {0}")]
     InvalidArtifact(&'static str),
+    #[error("{0:?} cannot encode {1:?}")]
+    UnsupportedCodec(VideoBackend, VideoCodec),
     #[error("media tool failed with exit code {0:?}")]
     ToolFailed(Option<i32>),
     #[error(transparent)]
@@ -172,6 +174,25 @@ pub struct MediaCommand {
 }
 
 impl MediaCommand {
+    /// VideoToolbox assigns a nominal duration to the last frame. The earlier
+    /// samples have a next PTS, but the final sample needs the verified end of
+    /// the video-only checkpoint. Both tracks use millisecond ticks here.
+    pub fn keep_checkpoint_end(&mut self, end_ms: u64) {
+        if end_ms > 0
+            && self
+                .args
+                .windows(2)
+                .any(|p| p == ["-video_track_timescale", "1000"])
+        {
+            let filter = format!(
+                r"setts=pts=PTS:dts=DTS:duration=if(lte(NEXT_PTS\,0)\,max(1\,{end_ms}-PTS)\,DURATION)"
+            );
+            let output = self.args.len() - 1;
+            self.args
+                .splice(output..output, ["-bsf:v".into(), filter.into()]);
+        }
+    }
+
     pub fn output(&self) -> Result<Output, MediaError> {
         let output = hinomo_core::background_command(&self.program)
             .args(&self.args)
@@ -185,22 +206,17 @@ impl MediaCommand {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NvencCodec {
+pub enum VideoCodec {
     #[default]
     Hevc,
     Av1,
     H264,
 }
 
-impl NvencCodec {
-    pub fn encoder(self) -> &'static str {
-        match self {
-            Self::Hevc => "hevc_nvenc",
-            Self::Av1 => "av1_nvenc",
-            Self::H264 => "h264_nvenc",
-        }
-    }
+/// Compatibility name for callers of the original Windows API.
+pub type NvencCodec = VideoCodec;
 
+impl VideoCodec {
     pub fn codec_name(self) -> &'static str {
         match self {
             Self::Hevc => "hevc",
@@ -213,6 +229,76 @@ impl NvencCodec {
         match self {
             Self::Hevc | Self::Av1 | Self::H264 => "mp4",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoBackend {
+    Nvenc,
+    VideoToolbox,
+}
+
+impl VideoBackend {
+    pub fn native() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::VideoToolbox
+        } else {
+            Self::Nvenc
+        }
+    }
+
+    pub fn encoder(self, codec: VideoCodec) -> Result<&'static str, MediaError> {
+        Ok(match (self, codec) {
+            (Self::Nvenc, VideoCodec::H264) => "h264_nvenc",
+            (Self::Nvenc, VideoCodec::Hevc) => "hevc_nvenc",
+            (Self::Nvenc, VideoCodec::Av1) => "av1_nvenc",
+            (Self::VideoToolbox, VideoCodec::H264) => "h264_videotoolbox",
+            (Self::VideoToolbox, VideoCodec::Hevc) => "hevc_videotoolbox",
+            (Self::VideoToolbox, VideoCodec::Av1) => {
+                return Err(MediaError::UnsupportedCodec(self, codec))
+            }
+        })
+    }
+
+    fn encoder_options(self, codec: VideoCodec) -> Result<Vec<OsString>, MediaError> {
+        let mut options = strings(["-c:v", self.encoder(codec)?]);
+        if self == Self::VideoToolbox {
+            // Never fall back to software.
+            options.extend(strings(["-allow_sw", "0", "-q:v", "80"]));
+            // Preserve irregular FFV1 timestamps instead of quantizing them to the nominal FPS.
+            options.extend(strings([
+                "-fps_mode:v",
+                "passthrough",
+                "-enc_time_base:v",
+                "demux",
+            ]));
+            if codec == VideoCodec::H264 {
+                options.extend(strings(["-profile:v", "high"]));
+            } else if codec == VideoCodec::Hevc {
+                options.extend(strings(["-tag:v", "hvc1"]));
+            }
+        }
+        Ok(options)
+    }
+
+    fn output_options(
+        self,
+        codec: VideoCodec,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<Vec<OsString>, MediaError> {
+        let mut options = self.encoder_options(codec)?;
+        // FFV1 checkpoints use a 1 ms Matroska clock. Retain it for the MP4
+        // track too so the last packet ends on the same tick (e.g. 24 fps).
+        let has_ext = |path: &Path, ext: &str| {
+            path.extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case(ext))
+        };
+        if self == Self::VideoToolbox && has_ext(source, "mkv") && has_ext(destination, "mp4") {
+            options.extend(strings(["-video_track_timescale", "1000"]));
+        }
+        Ok(options)
     }
 }
 
@@ -229,12 +315,25 @@ pub enum MediaToolsSource {
 pub struct MediaTools {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
+    video_backend: VideoBackend,
+    codecs: Arc<OnceLock<Vec<VideoCodec>>>,
 }
 
 impl Default for MediaTools {
     fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        if let Some(dir) = configured_ffmpeg_dir() {
+            return Self::new(dir.join("ffmpeg"), dir.join("ffprobe"));
+        }
         Self::new("ffmpeg", "ffprobe")
     }
+}
+
+#[cfg(target_os = "macos")]
+fn configured_ffmpeg_dir() -> Option<PathBuf> {
+    std::env::var_os("HINOMO_FFMPEG_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
 }
 
 impl MediaTools {
@@ -242,7 +341,57 @@ impl MediaTools {
         Self {
             ffmpeg: ffmpeg.into(),
             ffprobe: ffprobe.into(),
+            video_backend: VideoBackend::native(),
+            codecs: Arc::default(),
         }
+    }
+
+    pub fn video_backend(&self) -> VideoBackend {
+        self.video_backend
+    }
+
+    /// Probe actual MP4 output instead of trusting an advertised encoder or decoder.
+    /// Clones of the same tool pair share the result. Re-discovery starts a fresh check.
+    pub fn supported_codecs(&self) -> &[VideoCodec] {
+        self.codecs.get_or_init(|| match self.video_backend {
+            VideoBackend::Nvenc => vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
+            VideoBackend::VideoToolbox => [VideoCodec::H264, VideoCodec::Hevc]
+                .into_iter()
+                .filter(|codec| self.can_encode(*codec))
+                .collect(),
+        })
+    }
+
+    fn can_encode(&self, codec: VideoCodec) -> bool {
+        let Ok(options) = self.video_backend.encoder_options(codec) else {
+            return false;
+        };
+        let mut command = hinomo_core::background_command(&self.ffmpeg);
+        command
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=256x144:rate=30",
+                "-frames:v",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .args(options)
+            .args([
+                "-movflags",
+                "frag_keyframe+empty_moov",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ]);
+        bounded_output(&mut command).is_some_and(|bytes| {
+            bytes.get(4..8) == Some(b"ftyp") && bytes.windows(4).any(|tag| tag == b"mdat")
+        })
     }
 
     pub fn ffmpeg_path(&self) -> &Path {
@@ -283,10 +432,24 @@ impl MediaTools {
         data_dir: Option<&Path>,
     ) -> Option<(Self, MediaToolsSource, String)> {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        Self::discover_in(std::env::split_paths(&path), app_dir, data_dir)
+        let dirs = std::env::split_paths(&path);
+        #[cfg(target_os = "macos")]
+        if let Some(directory) = configured_ffmpeg_dir() {
+            // An explicit tool selection must not silently mix unrelated Homebrew versions.
+            return Self::discover_in(std::iter::once(directory), None, None);
+        }
+        #[cfg(target_os = "macos")]
+        let dirs = dirs.filter(|dir| dir.is_absolute()).chain([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ]);
+        Self::discover_in(dirs, app_dir, data_dir)
     }
 
-    fn discover_in(
+    /// Resolve a pair from the caller's search paths and managed locations.
+    /// Unlike `discover_verified`, this does not add host-specific search paths
+    /// or read an explicit FFmpeg override from the current environment.
+    pub fn discover_in(
         paths: impl Iterator<Item = PathBuf>,
         app_dir: Option<&Path>,
         data_dir: Option<&Path>,
@@ -391,6 +554,15 @@ impl MediaTools {
         source: &Path,
         seek_ms: u64,
     ) -> Result<MediaCommand, MediaError> {
+        self.preview_frame_png_command(source, seek_ms, 0)
+    }
+
+    pub fn preview_frame_png_command(
+        &self,
+        source: &Path,
+        seek_ms: u64,
+        skip_frames: usize,
+    ) -> Result<MediaCommand, MediaError> {
         if source.as_os_str().is_empty() {
             return Err(MediaError::InvalidDestination);
         }
@@ -400,6 +572,9 @@ impl MediaTools {
         }
         args.push("-i".into());
         args.push(source.as_os_str().into());
+        if skip_frames > 0 {
+            args.extend(strings(["-vf", &format!("trim=start_frame={skip_frames}")]));
+        }
         args.extend(strings([
             "-frames:v",
             "1",
@@ -457,7 +632,7 @@ impl MediaTools {
         range: ClipRange,
         destination: &Path,
     ) -> Result<MediaCommand, MediaError> {
-        self.encode_command(source.path(), destination, Some(range), "ffv1")
+        self.encode_command(source.path(), destination, Some(range), None)
     }
 
     pub fn checkpoint_command(
@@ -465,7 +640,7 @@ impl MediaTools {
         source: &Path,
         destination: &Path,
     ) -> Result<MediaCommand, MediaError> {
-        self.encode_command(source, destination, None, "ffv1")
+        self.encode_command(source, destination, None, None)
     }
 
     pub fn preview_command(
@@ -481,9 +656,9 @@ impl MediaTools {
         &self,
         source: &Path,
         destination: &Path,
-        codec: NvencCodec,
+        codec: VideoCodec,
     ) -> Result<MediaCommand, MediaError> {
-        self.encode_command(source, destination, None, codec.encoder())
+        self.encode_command(source, destination, None, Some(codec))
     }
 
     pub fn extract_audio_for_stt_command(
@@ -531,7 +706,7 @@ impl MediaTools {
         audio_source: &Path,
         clip_range: Option<ClipRange>,
         destination: &Path,
-        codec: NvencCodec,
+        codec: VideoCodec,
     ) -> Result<MediaCommand, MediaError> {
         self.final_encode_with_audio_and_subtitles_command(
             video_source,
@@ -553,7 +728,7 @@ impl MediaTools {
         subtitle_path: Option<&Path>,
         subtitle_language: Option<&str>,
         destination: &Path,
-        codec: NvencCodec,
+        codec: VideoCodec,
     ) -> Result<MediaCommand, MediaError> {
         if video_source == destination
             || audio_source == destination
@@ -593,18 +768,12 @@ impl MediaTools {
             args.push("-i".into());
             args.push(subtitle.as_os_str().into());
         }
-        args.extend(strings([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a?",
-            "-c:v",
-            codec.encoder(),
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "copy",
-        ]));
+        args.extend(strings(["-map", "0:v:0", "-map", "1:a?"]));
+        args.extend(
+            self.video_backend
+                .output_options(codec, video_source, destination)?,
+        );
+        args.extend(strings(["-pix_fmt", "yuv420p", "-c:a", "copy"]));
         if let Some(sub_codec) = subtitle_codec {
             args.extend(strings(["-map", "2:s:0", "-c:s", sub_codec]));
             if let Some(lang) = subtitle_language
@@ -626,7 +795,7 @@ impl MediaTools {
         source: &Path,
         destination: &Path,
         range: Option<ClipRange>,
-        encoder: &str,
+        codec: Option<VideoCodec>,
     ) -> Result<MediaCommand, MediaError> {
         if source == destination
             || source.as_os_str().is_empty()
@@ -644,10 +813,20 @@ impl MediaTools {
                 &seconds(range.duration_ms()),
             ]));
         }
-        args.extend(strings([
-            "-map", "0:v:0", "-map", "0:a?", "-c:v", encoder, "-c:a", "copy",
-        ]));
-        if encoder == "ffv1" {
+        args.extend(strings(["-map", "0:v:0", "-map", "0:a?"]));
+        if let Some(codec) = codec {
+            args.extend(
+                self.video_backend
+                    .output_options(codec, source, destination)?,
+            );
+            if self.video_backend == VideoBackend::VideoToolbox {
+                args.extend(strings(["-pix_fmt", "yuv420p"]));
+            }
+        } else {
+            args.extend(strings(["-c:v", "ffv1"]));
+        }
+        args.extend(strings(["-c:a", "copy"]));
+        if codec.is_none() {
             args.extend(strings(["-level", "3", "-g", "1", "-slicecrc", "1"]));
         }
         args.push(destination.as_os_str().into());
@@ -749,10 +928,9 @@ fn fallback_directories<'a>(
     bundled.chain(managed)
 }
 
-fn tool_version(program: &Path, tool: &str) -> Option<String> {
+fn bounded_output(command: &mut std::process::Command) -> Option<Vec<u8>> {
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut child = hinomo_core::background_command(program)
-        .arg("-version")
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -785,9 +963,13 @@ fn tool_version(program: &Path, tool: &str) -> Option<String> {
     if !status.success() {
         return None;
     }
-    let bytes = receiver
+    receiver
         .recv_timeout(deadline.checked_duration_since(Instant::now())?)
-        .ok()?;
+        .ok()
+}
+
+fn tool_version(program: &Path, tool: &str) -> Option<String> {
+    let bytes = bounded_output(hinomo_core::background_command(program).arg("-version"))?;
     let output = String::from_utf8_lossy(&bytes);
     let line = output
         .lines()
@@ -856,6 +1038,97 @@ mod tests {
     }
 
     #[test]
+    fn videotoolbox_never_allows_software_encoding_and_uses_mp4_tags() {
+        let backend = VideoBackend::VideoToolbox;
+        assert_eq!(serde_json::to_value(backend).unwrap(), "video_toolbox");
+        for (codec, encoder, extra) in [
+            (
+                VideoCodec::H264,
+                "h264_videotoolbox",
+                ["-profile:v", "high"],
+            ),
+            (VideoCodec::Hevc, "hevc_videotoolbox", ["-tag:v", "hvc1"]),
+        ] {
+            let args = backend.encoder_options(codec).unwrap();
+            assert!(args.windows(2).any(|pair| pair == ["-c:v", encoder]));
+            assert!(args.windows(2).any(|pair| pair == ["-allow_sw", "0"]));
+            assert!(args
+                .windows(2)
+                .any(|pair| pair == ["-fps_mode:v", "passthrough"]));
+            assert!(args
+                .windows(2)
+                .any(|pair| pair == ["-enc_time_base:v", "demux"]));
+            assert!(args.windows(2).any(|pair| pair == extra));
+            assert_eq!(args.iter().filter(|arg| *arg == "-c:v").count(), 1);
+        }
+    }
+
+    #[test]
+    fn videotoolbox_muxes_japanese_text_without_changing_video_or_audio_encoders() {
+        let tools = MediaTools {
+            video_backend: VideoBackend::VideoToolbox,
+            ..MediaTools::default()
+        };
+        // A serialized Windows job must fail before FFmpeg gets a chance to pick a default.
+        assert!(matches!(
+            tools.final_encode_command(
+                Path::new("restored.mkv"),
+                Path::new("output.mp4"),
+                VideoCodec::Av1,
+            ),
+            Err(MediaError::UnsupportedCodec(
+                VideoBackend::VideoToolbox,
+                VideoCodec::Av1
+            ))
+        ));
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let args = tools
+                .final_encode_with_audio_and_subtitles_command(
+                    Path::new("restored.mkv"),
+                    Path::new("source.mp4"),
+                    None,
+                    Some(Path::new("일본어 자막.ja.srt")),
+                    Some("ja"),
+                    Path::new("output.mp4"),
+                    codec,
+                )
+                .unwrap()
+                .args;
+            for pair in [
+                ["-i", "일본어 자막.ja.srt"],
+                ["-map", "2:s:0"],
+                ["-c:s", "mov_text"],
+                ["-metadata:s:s:0", "language=jpn"],
+                ["-c:a", "copy"],
+                ["-c:v", VideoBackend::VideoToolbox.encoder(codec).unwrap()],
+                ["-allow_sw", "0"],
+                ["-video_track_timescale", "1000"],
+            ] {
+                assert!(args.windows(2).any(|chunk| chunk == pair), "{pair:?}");
+            }
+            assert_eq!(args.iter().filter(|a| *a == "-c:v").count(), 1);
+        }
+    }
+
+    #[test]
+    fn only_videotoolbox_checkpoint_exports_set_the_mp4_clock() {
+        for (backend, source, destination, set_clock) in [
+            (VideoBackend::VideoToolbox, "a.MKV", "b.MP4", true),
+            (VideoBackend::VideoToolbox, "a.mp4", "b.mp4", false),
+            (VideoBackend::VideoToolbox, "a.mkv", "b.mkv", false),
+            (VideoBackend::Nvenc, "a.mkv", "b.mp4", false),
+        ] {
+            let args = backend
+                .output_options(VideoCodec::H264, Path::new(source), Path::new(destination))
+                .unwrap();
+            assert_eq!(
+                args.iter().any(|arg| arg == "-video_track_timescale"),
+                set_clock
+            );
+        }
+    }
+
+    #[test]
     fn clip_checkpoint_and_preview_use_lossless_encoding_without_overwriting() {
         let tools = MediaTools::default();
         let source = SourceMedia::new("source media.mp4").unwrap();
@@ -892,9 +1165,12 @@ mod tests {
     #[test]
     fn final_encode_uses_the_selected_nvenc_codec_and_audio_passthrough() {
         for codec in [NvencCodec::Hevc, NvencCodec::Av1, NvencCodec::H264] {
-            let command = MediaTools::default()
-                .final_encode_command(Path::new("checkpoint.mkv"), Path::new("output.mp4"), codec)
-                .unwrap();
+            let command = MediaTools {
+                video_backend: VideoBackend::Nvenc,
+                ..MediaTools::default()
+            }
+            .final_encode_command(Path::new("checkpoint.mkv"), Path::new("output.mp4"), codec)
+            .unwrap();
             let args: Vec<_> = command
                 .args
                 .iter()
@@ -902,7 +1178,7 @@ mod tests {
                 .collect();
             assert!(args
                 .windows(2)
-                .any(|pair| pair == ["-c:v", codec.encoder()]));
+                .any(|pair| pair == ["-c:v", VideoBackend::Nvenc.encoder(codec).unwrap()]));
             assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
         }
         assert_eq!(NvencCodec::default(), NvencCodec::Hevc);
@@ -931,7 +1207,11 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-t", "2.500"]));
         assert!(args.windows(2).any(|pair| pair == ["-map", "0:v:0"]));
         assert!(args.windows(2).any(|pair| pair == ["-map", "1:a?"]));
-        assert!(args.windows(2).any(|pair| pair == ["-c:v", "hevc_nvenc"]));
+        assert!(args.windows(2).any(|pair| pair
+            == [
+                "-c:v",
+                tools.video_backend().encoder(VideoCodec::Hevc).unwrap()
+            ]));
         assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
         assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
 
@@ -1081,6 +1361,29 @@ fn main() {
             })
             .collect();
         (root, paths)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn explicit_ffmpeg_folder_never_falls_through_to_a_managed_pair() {
+        const CHILD: &str = "HINOMO_FFMPEG_TEST_DATA";
+        if let Some(data) = std::env::var_os(CHILD) {
+            let data = PathBuf::from(data);
+            assert!(MediaTools::discover_verified(None, Some(&data)).is_none());
+            assert!(MediaTools::discover_in(std::iter::empty(), None, Some(&data)).is_some());
+            return;
+        }
+        let (root, paths) = version_fixture("explicit", &["empty", "valid"]);
+        fs::create_dir_all(root.join("tools/ffmpeg")).unwrap();
+        fs::rename(&paths[1], root.join("tools/ffmpeg/bin")).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("explicit_ffmpeg_folder_never_falls_through_to_a_managed_pair")
+            .env(CHILD, &root)
+            .env("HINOMO_FFMPEG_DIR", &paths[0])
+            .status()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
     }
 
     #[test]

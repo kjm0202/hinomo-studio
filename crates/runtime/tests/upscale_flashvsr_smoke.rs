@@ -156,6 +156,10 @@ with av.open(sys.argv[1]) as container:
 
 #[tokio::test]
 async fn invalid_options_and_offline_missing_models_fail_before_native_imports() {
+    // This adapter rejects symlinked model roots. Resolve macOS's /var alias.
+    #[cfg(target_os = "macos")]
+    let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    #[cfg(not(target_os = "macos"))]
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source.mkv");
     fs::write(&source, b"placeholder").unwrap();

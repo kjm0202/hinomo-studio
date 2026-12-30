@@ -4,6 +4,8 @@ use hinomo_core::domain::HardwareTier;
 use hinomo_runtime::power::{
     OsPowerExecutor, PowerAction, PowerExecutionPlan, PowerExecutor, PowerOutcome,
 };
+#[cfg(target_os = "macos")]
+use hinomo_runtime::supervisor::apple::MacHardware;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -13,6 +15,11 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Serialize)]
 pub struct SystemResourcesResponse {
+    pub compute_backend: hinomo_runtime::catalog::ComputeBackend,
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_hardware: Option<&'static MacHardware>,
+    pub unified_memory_ready: Option<bool>,
     pub detected: bool,
     pub tier: HardwareTier,
     pub total_vram_mb: u64,
@@ -46,7 +53,11 @@ fn ram_bytes() -> Option<u64> {
             .ok()?
             .checked_mul(1024)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        hinomo_runtime::supervisor::apple::unified_memory_bytes()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -117,6 +128,14 @@ impl AppRuntime {
             tokio::task::spawn_blocking(ram_bytes)
         );
         SystemResourcesResponse {
+            compute_backend: self.catalog.backend(),
+            #[cfg(target_os = "macos")]
+            mac_hardware: if self.apple_mps() {
+                Some(MacHardware::detect().await)
+            } else {
+                None
+            },
+            unified_memory_ready: self.gpu_monitor.unified_memory_ready().ok(),
             detected: gpu.detected,
             tier: gpu.tier,
             total_vram_mb: gpu.total_vram_mb,
@@ -189,6 +208,9 @@ impl AppRuntime {
         input: SchedulePowerActionInput,
         emit: impl Fn(PowerCountdownEvent) -> Result<(), String> + Send + Sync + 'static,
     ) -> Result<PowerActionStatusResponse, String> {
+        if self.apple_mps() {
+            return Err("Power scheduling is unavailable on macOS".into());
+        }
         self.schedule_with_executor(input, emit, Arc::new(OsPowerExecutor))
     }
 

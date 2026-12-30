@@ -1,6 +1,6 @@
 use hinomo_core::domain::{CheckpointMode, HardwareTier, OutputArtifact, Stage, TermEntry};
 use hinomo_core::job::JobState;
-use hinomo_media::{MediaInfo, NvencCodec};
+use hinomo_media::{MediaInfo, VideoCodec};
 use hinomo_runtime::catalog::ResourceKind;
 use hinomo_runtime::installer::WeightsState;
 use hinomo_runtime::pipeline::{
@@ -29,6 +29,8 @@ pub struct FrameResponse {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineCatalogItem {
+    pub compute_backend: hinomo_runtime::catalog::ComputeBackend,
+    pub unavailable_reason: Option<&'static str>,
     pub paths: Option<hinomo_runtime::installer::PathView>,
     pub weights_status: WeightsState,
     pub weights_managed: bool,
@@ -98,6 +100,7 @@ pub struct PreviewSampleResponse {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HardwareTierResponse {
+    pub compute_backend: hinomo_runtime::catalog::ComputeBackend,
     pub detected: bool,
     pub tier: HardwareTier,
     pub tier_key: String,
@@ -161,6 +164,8 @@ pub enum VideoStageInput {
         min_free_vram_mb: Option<u64>,
         #[serde(default)]
         skip_check: bool,
+        #[serde(default = "default_true")]
+        allow_download: bool,
         #[serde(default)]
         dry_run_restore: bool,
     },
@@ -290,8 +295,8 @@ pub struct SubmitJobInput {
     pub mask_regions: Vec<[f64; 4]>,
     #[serde(default = "default_crop_padding")]
     pub crop_padding: u32,
-    #[serde(default)]
-    pub codec: NvencCodec,
+    #[serde(default = "default_output_codec")]
+    pub codec: VideoCodec,
     #[serde(default)]
     pub private_mode: bool,
     #[serde(default)]
@@ -351,7 +356,7 @@ pub struct JobSummary {
     pub outputs: Vec<OutputArtifact>,
     pub untranslated_count: usize,
     pub private_mode: bool,
-    pub codec: Option<NvencCodec>,
+    pub codec: Option<VideoCodec>,
     pub failure: Option<String>,
     pub stage_order: Vec<Stage>,
     pub completed_stages: Vec<Stage>,
@@ -419,11 +424,19 @@ pub(super) fn default_crop_padding() -> u32 {
     64
 }
 
-pub(super) fn parse_nvenc_codec(name: Option<&str>) -> Option<NvencCodec> {
+pub(super) fn default_output_codec() -> VideoCodec {
+    if cfg!(target_os = "macos") {
+        VideoCodec::H264
+    } else {
+        VideoCodec::Hevc
+    }
+}
+
+pub(super) fn parse_video_codec(name: Option<&str>) -> Option<VideoCodec> {
     match name? {
-        "hevc" => Some(NvencCodec::Hevc),
-        "av1" => Some(NvencCodec::Av1),
-        "h264" => Some(NvencCodec::H264),
+        "hevc" => Some(VideoCodec::Hevc),
+        "av1" => Some(VideoCodec::Av1),
+        "h264" => Some(VideoCodec::H264),
         _ => None,
     }
 }
@@ -459,7 +472,10 @@ pub(super) fn resolve_data_dir_with(
     if let Some(dir) = override_dir.filter(|dir| !dir.as_os_str().is_empty()) {
         return dir;
     }
-    if let Some(dir) = exe.and_then(Path::parent) {
+    if let Some(dir) = exe
+        .and_then(Path::parent)
+        .filter(|dir| !dir.ends_with("Contents/MacOS"))
+    {
         if dir.join("portable.txt").is_file() {
             return dir.join("data");
         }
@@ -472,7 +488,11 @@ fn default_data_dir() -> PathBuf {
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
         return PathBuf::from(local_app_data).join("HinomoStudio");
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    if let Some(home) = env::home_dir() {
+        return home.join("Library/Application Support/io.hinomo.studio");
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
             return PathBuf::from(xdg).join("hinomo-studio");
@@ -494,6 +514,16 @@ pub fn resolve_engines_dir() -> PathBuf {
 }
 
 pub(super) fn resolve_engines_dir_with(cwd: Option<PathBuf>, exe: Option<PathBuf>) -> PathBuf {
+    // Packaged applications must never import Python from the launch directory.
+    if let Some(contents) = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|dir| dir.ends_with("MacOS"))
+        .and_then(Path::parent)
+        .filter(|dir| dir.ends_with("Contents"))
+    {
+        return contents.join("Resources/engines");
+    }
     let mut candidates = Vec::new();
     if let Some(cwd) = cwd {
         candidates.push(cwd.join("engines"));

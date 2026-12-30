@@ -227,12 +227,29 @@ impl AppRuntime {
         private_mode: bool,
         input: &SubtitleJobInput,
     ) -> Result<SubtitleJobSpec, String> {
-        let mut stt_params = match input.stt_engine_id.as_str() {
-            STT_KOTOBA_WHISPER_ENGINE_ID => SttEngineParams::kotoba_whisper(),
-            STT_WHISPERX_ENGINE_ID => SttEngineParams::whisperx(),
-            other => return Err(format!("unsupported STT Engine: {other}")),
+        let mut stt_params = if self.apple_mps() {
+            if input.dry_run_stt {
+                return Err("Apple Silicon requires a real speech recognition engine".into());
+            }
+            if !(input.write_srt || input.dual_subtitles || input.soft_mux) {
+                return Err("Choose an SRT file, dual subtitles or an embedded track".into());
+            }
+            match input.stt_engine_id.as_str() {
+                STT_KOTOBA_WHISPER_ENGINE_ID => SttEngineParams::kotoba_whisper_mps(),
+                STT_WHISPERX_ENGINE_ID => SttEngineParams::whisperx_mps(),
+                other => return Err(format!("unsupported STT Engine: {other}")),
+            }
+        } else {
+            match input.stt_engine_id.as_str() {
+                STT_KOTOBA_WHISPER_ENGINE_ID => SttEngineParams::kotoba_whisper(),
+                STT_WHISPERX_ENGINE_ID => SttEngineParams::whisperx(),
+                other => return Err(format!("unsupported STT Engine: {other}")),
+            }
         };
         stt_params.language = input.source_language.trim().to_owned();
+        if self.apple_mps() {
+            stt_params.language.make_ascii_lowercase();
+        }
         stt_params.dry_run_stt = input.dry_run_stt;
         stt_params.validate().map_err(|error| error.to_string())?;
         let stt_command = self.resolve_engine_command(&stt_params.engine_id)?;
@@ -247,6 +264,16 @@ impl AppRuntime {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+
+        if self.apple_mps() {
+            let translating = local_id.is_some() || (remote_id.is_some() && !input.local_only);
+            if input.dual_subtitles && !translating {
+                return Err("Dual subtitles require a translation profile".into());
+            }
+            if translating && input.target_language.trim().is_empty() {
+                return Err("Choose a target language for translation".into());
+            }
+        }
 
         let remote = match remote_id {
             Some(id) => {
