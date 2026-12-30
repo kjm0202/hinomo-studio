@@ -29,7 +29,10 @@ struct PrivateResume {
 
 #[derive(Clone)]
 pub(super) struct ActiveJob {
-    summary: JobSummary,
+    pub(super) summary: JobSummary,
+    // Private recovery may redact the output directory. Never send it to the
+    // WebView or SQLite, but allow opening the result during this session.
+    pub(super) hidden_output_parent: Option<PathBuf>,
     cancel: Option<CancellationToken>,
     submit_order: u64,
 }
@@ -62,6 +65,7 @@ impl AppRuntime {
                 job_id.clone(),
                 ActiveJob {
                     summary: initial_summary.clone(),
+                    hidden_output_parent: None,
                     cancel: Some(cancel_token),
                     submit_order,
                 },
@@ -138,7 +142,12 @@ impl AppRuntime {
 
             let event = match outcome {
                 Ok(mut result) => {
+                    let mut hidden_output_parent = None;
                     if hide_output_parent {
+                        hidden_output_parent = result
+                            .outputs
+                            .first()
+                            .and_then(|output| output.path.parent().map(PathBuf::from));
                         for output in &mut result.outputs {
                             output.path =
                                 PathBuf::from(output.path.file_name().unwrap_or_default());
@@ -175,6 +184,7 @@ impl AppRuntime {
                                 entry.summary.completed = 1;
                                 entry.summary.total = 1;
                                 entry.summary.outputs = result.outputs;
+                                entry.hidden_output_parent = hidden_output_parent;
                                 entry.summary.untranslated_count = result.untranslated_count;
                                 entry.summary.failure = result.failure;
                                 entry.summary.completed_stages = final_completed_stages;
@@ -574,6 +584,7 @@ impl AppRuntime {
                 job_id.to_owned(),
                 ActiveJob {
                     summary: placeholder_summary,
+                    hidden_output_parent: None,
                     cancel: None,
                     submit_order,
                 },

@@ -1,5 +1,6 @@
 mod dto;
 mod engines;
+mod intermediates;
 mod jobs;
 mod media;
 mod power;
@@ -32,6 +33,7 @@ use hinomo_runtime::translate::{
     OpenAiTransport, TranslateError, TranslationRequest, TranslationResponse, TranslationService,
     TranslationTransport,
 };
+pub use intermediates::HistoryEntry;
 use jobs::ActiveJob;
 use power::PowerState;
 pub use power::{
