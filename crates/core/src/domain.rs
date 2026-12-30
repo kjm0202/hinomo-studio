@@ -515,6 +515,7 @@ pub struct OomBackoffPolicy {
     pub min_tile_size: u32,
     pub swap_step: u32,
     pub max_blocks_to_swap: u32,
+    pub swap_before_tiling: bool,
     pub min_chunk_frames: Option<u32>,
     pub min_img_size: Option<u32>,
     pub enable_staged_backoff: bool,
@@ -527,6 +528,7 @@ impl Default for OomBackoffPolicy {
             min_tile_size: 1,
             swap_step: 0,
             max_blocks_to_swap: 0,
+            swap_before_tiling: false,
             min_chunk_frames: None,
             min_img_size: None,
             enable_staged_backoff: false,
@@ -547,6 +549,7 @@ impl OomBackoffPolicy {
                 min_tile_size: 256,
                 swap_step: 8,
                 max_blocks_to_swap: 32,
+                swap_before_tiling: engine_id == "upscale-seedvr2-7b",
                 ..Self::default()
             },
             "watermark-diffueraser" => Self {
@@ -570,6 +573,7 @@ impl OomBackoffPolicy {
         }
         self.swap_step = self.swap_step.max(floor.swap_step);
         self.max_blocks_to_swap = self.max_blocks_to_swap.max(floor.max_blocks_to_swap);
+        self.swap_before_tiling |= floor.swap_before_tiling;
         if let Some(min_chunk) = floor.min_chunk_frames {
             self.min_chunk_frames = Some(
                 self.min_chunk_frames
@@ -613,7 +617,40 @@ impl OomBackoffPolicy {
         self
     }
 
+    /// Prefer moving weights to RAM over shrinking VAE tiles. The last
+    /// fallback bounds tile scratch space once the swap budget is exhausted.
+    fn after_seed7b_oom(self, attempt: u32, params: OomParameters) -> OomDecision {
+        if !(1..=4).contains(&attempt) {
+            return OomDecision::Fail;
+        }
+        let mut after = params.clone();
+        let blocks = params.blocks_to_swap.unwrap_or(16);
+        let next = [16, 24, 32]
+            .into_iter()
+            .find(|&n| n > blocks && n <= self.max_blocks_to_swap);
+        if params.batch_size.unwrap_or(1) > 1 {
+            after.batch_size = Some(1);
+        }
+        if let Some(n) = next {
+            after.blocks_to_swap = Some(n);
+        } else {
+            let shrink = |tile: u32| tile.min(self.min_tile_size.max(256));
+            after.vae_encode_tile_size = params.vae_encode_tile_size.map(shrink);
+            after.vae_decode_tile_size = params.vae_decode_tile_size.map(shrink);
+        }
+        if after == params {
+            return OomDecision::Fail;
+        }
+        OomDecision::Retry(OomBackoffDelta {
+            before: params,
+            after,
+        })
+    }
+
     pub fn after_oom(self, attempt: u32, params: OomParameters) -> OomDecision {
+        if self.swap_before_tiling {
+            return self.after_seed7b_oom(attempt, params);
+        }
         if attempt != 1 {
             return OomDecision::Fail;
         }
@@ -909,6 +946,36 @@ mod tests {
         assert_eq!(ltx24["staged_mode"], "single");
 
         assert!(recommended_params("unknown-engine", HardwareTier::Gb16).is_empty());
+    }
+
+    #[test]
+    fn seed7b_oom_swaps_before_reducing_tiles_and_stops_at_the_floor() {
+        let policy = OomBackoffPolicy::default().with_engine_floor("upscale-seedvr2-7b");
+        let mut params = OomParameters {
+            batch_size: Some(5),
+            blocks_to_swap: Some(0),
+            vae_encode_tile_size: Some(512),
+            vae_decode_tile_size: Some(384),
+            ..Default::default()
+        };
+        assert_eq!(policy.after_oom(5, params.clone()), OomDecision::Fail);
+        for (attempt, swap, encode, decode) in [
+            (1, 16, 512, 384),
+            (2, 24, 512, 384),
+            (3, 32, 512, 384),
+            (4, 32, 256, 256),
+        ] {
+            let OomDecision::Retry(delta) = policy.after_oom(attempt, params.clone()) else {
+                panic!("expected a smaller memory footprint on retry {attempt}");
+            };
+            assert_eq!(delta.before, params);
+            params = delta.after;
+            assert_eq!(params.batch_size, Some(1));
+            assert_eq!(params.blocks_to_swap, Some(swap));
+            assert_eq!(params.vae_encode_tile_size, Some(encode));
+            assert_eq!(params.vae_decode_tile_size, Some(decode));
+        }
+        assert_eq!(policy.after_oom(1, params), OomDecision::Fail);
     }
 
     #[test]

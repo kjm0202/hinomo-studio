@@ -27,6 +27,10 @@ pub enum SchedulerError {
     Cancelled,
     #[error("Engine Stage failed")]
     StageFailed,
+    #[error("{0}")]
+    Vram(crate::supervisor::RecoveryError),
+    #[error("SeedVR2 7B ran out of memory during inference ({free_mb} MiB free before launch). Reduce resolution or use SeedVR2 3B.")]
+    SeedOutOfMemory { free_mb: u64 },
     #[error("GPU ownership could not be safely released")]
     GpuUnavailable,
     #[error("Job state transition rejected")]

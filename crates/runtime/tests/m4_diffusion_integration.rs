@@ -1,20 +1,21 @@
 use async_trait::async_trait;
 use hinomo_core::{
-    domain::{ClipRange, HardwareTier, PrivateMode, SourceMedia, Stage, StageOrder},
+    domain::{ClipRange, HardwareTier, PreviewSample, PrivateMode, SourceMedia, Stage, StageOrder},
     job::JobState,
 };
 use hinomo_media::{ArtifactExpectation, MediaTools, NvencCodec};
 use hinomo_runtime::{
     persistence::SqliteStore,
     pipeline::{
-        build_video_pipeline_job, MosaicKukkiriLtxParams, UpscaleSeedVr2Params,
-        VideoPipelineJobSpec, VideoStageSpec, WatermarkDiffuEraserParams,
+        build_video_pipeline_job, MosaicKukkiriLtxParams, PreviewStagesRequest,
+        UpscaleSeedVr2Params, VideoPipelineJobSpec, VideoStageSpec, WatermarkDiffuEraserParams,
         MOSAIC_KUKKIRI_LTX_ENGINE_ID, UPSCALE_SEEDVR2_3B_ENGINE_ID, UPSCALE_SEEDVR2_7B_ENGINE_ID,
         WATERMARK_DIFFUERASER_ENGINE_ID,
     },
     scheduler::{FinalEncodeConfig, NoCompletionHook, Scheduler, SubmitOptions, VideoStage},
     supervisor::{
-        ArtifactValidation, EngineCommand, GpuMonitor, RecoveryError, Supervisor, SupervisorConfig,
+        ArtifactValidation, EngineCommand, GpuDeviceInfo, GpuMonitor, GpuVendor, RecoveryError,
+        Supervisor, SupervisorConfig,
     },
     translate::{
         TranslateError, TranslationRequest, TranslationResponse, TranslationService,
@@ -26,7 +27,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::sync::mpsc;
@@ -133,12 +137,19 @@ fn make_scheduler_with_vram(
     free_mb: u64,
     total_mb: u64,
 ) -> (Scheduler, Arc<SqliteStore>, PathBuf) {
+    make_scheduler_with_gpu(root, Arc::new(FixedGpu { total_mb, free_mb }))
+}
+
+fn make_scheduler_with_gpu(
+    root: &Path,
+    gpu: Arc<dyn GpuMonitor>,
+) -> (Scheduler, Arc<SqliteStore>, PathBuf) {
     fs::create_dir_all(root).unwrap();
     let work_root = root.join("work");
     let private_root = root.join("private");
     let sqlite = Arc::new(SqliteStore::open(&root.join("state.sqlite")).unwrap());
     let supervisor = Supervisor::new(
-        Arc::new(FixedGpu { total_mb, free_mb }),
+        gpu,
         SupervisorConfig {
             cancel_grace: Duration::from_secs(5),
             io_timeout: Duration::from_secs(10),
@@ -377,6 +388,177 @@ async fn oom_backoff_relaxes_all_three_diffusion_engines_and_blocks_floor_retry(
             1,
             "{engine_id} should not retry at floor"
         );
+    }
+}
+
+struct Radeon(AtomicU64);
+#[async_trait]
+impl GpuMonitor for Radeon {
+    async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+        Ok(self.0.load(Ordering::Relaxed))
+    }
+
+    async fn device_info(&self) -> Option<GpuDeviceInfo> {
+        Some(GpuDeviceInfo {
+            vendor: GpuVendor::Amd,
+            name: "Radeon".into(),
+            arch: Some("gfx1030".into()),
+            hip_device_index: Some(1),
+            total_vram_mb: 16364,
+            available_vram_mb: self.available_vram_mb().await.ok()?,
+        })
+    }
+}
+
+#[tokio::test]
+async fn seed7b_resume_reuses_checkpoint_and_backs_off_from_the_actual_swap_count() {
+    if !dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = make_watermarked_av_source(root.path(), "source.mp4");
+    let gpu = Arc::new(Radeon(AtomicU64::new(11000)));
+    let (scheduler, store, _) = make_scheduler_with_gpu(root.path(), gpu.clone());
+    let first = mock_stage(
+        Stage::MosaicRestoration,
+        MOSAIC_KUKKIRI_LTX_ENGINE_ID,
+        "restore",
+        json!({"mode":"success","copy_source":true}),
+    );
+    let seed = mock_stage(
+        Stage::Upscaling,
+        UPSCALE_SEEDVR2_7B_ENGINE_ID,
+        "seed",
+        json!({
+            "mode":"oom_once", "batch_size":1, "precision":"fp8", "scale":2, "blocks_to_swap":16,
+            "vae_encode_tile_size":512, "vae_decode_tile_size":512,
+            "expected_backoff":{"blocks_to_swap":32, "vae_decode_tile_size":512}
+        }),
+    );
+    let id = "job-seed7b-resume";
+    let failed = scheduler
+        .submit(hinomo_runtime::scheduler::JobRequest {
+            job: hinomo_core::domain::Job {
+                id: id.into(),
+                source_media: SourceMedia::new(&source).unwrap(),
+                clip_range: None,
+                stage_order: StageOrder::new(vec![Stage::MosaicRestoration, Stage::Upscaling])
+                    .unwrap(),
+                output_directory: root.path().join("out"),
+                private_mode: PrivateMode(false),
+            },
+            stages: vec![first, seed],
+            translation: None,
+            stt: None,
+            stt_translation: None,
+            subtitle_output: None,
+            priority: 0,
+        })
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(failed.state, JobState::Failed);
+    assert_eq!(failed.attempts.len(), 1);
+    let error = failed.failure.unwrap();
+    assert!(
+        error.contains("11264") && error.contains("11000"),
+        "{error}"
+    );
+    assert_eq!(store.checkpoints(id).unwrap().len(), 1);
+
+    gpu.0.store(13824, Ordering::Relaxed);
+    let resumed = scheduler
+        .resume_job_with_resolver(id, SubmitOptions::default(), |engine| {
+            assert_eq!(engine, UPSCALE_SEEDVR2_7B_ENGINE_ID);
+            Ok(mock_cmd())
+        })
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(resumed.state, JobState::Completed, "{:?}", resumed.failure);
+    assert_eq!(resumed.attempts.len(), 2);
+    assert_eq!(
+        resumed.attempts[0].seedvr2_offload.unwrap().blocks_to_swap,
+        24
+    );
+    assert_eq!(
+        resumed.attempts[1].seedvr2_offload.unwrap().blocks_to_swap,
+        32
+    );
+    let delta = resumed.attempts[1].oom_backoff.as_ref().unwrap();
+    assert_eq!(delta.before.blocks_to_swap, Some(24));
+    assert_eq!(delta.after.blocks_to_swap, Some(32));
+    assert_eq!(delta.after.vae_decode_tile_size, Some(512));
+}
+
+#[tokio::test]
+async fn seed7b_preview_retries_with_small_tiles_and_cleans_up_at_the_floor() {
+    if !dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.mkv");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-n",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x96:rate=8",
+            "-t",
+            "1",
+            "-c:v",
+            "ffv1",
+        ])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let gpu = Arc::new(Radeon(AtomicU64::new(12400)));
+    let (scheduler, store, _) = make_scheduler_with_gpu(root.path(), gpu);
+    for always_oom in [false, true] {
+        let mut seed = VideoStageSpec::upscale_seedvr2_7b(
+            mock_cmd(),
+            UpscaleSeedVr2Params::for_7b_tier(HardwareTier::Gb16),
+        )
+        .unwrap();
+        seed.params.extend(
+            json!({
+                "mode":"oom_once", "always_oom":always_oom, "copy_source":true,
+                "vae_overlap":192,
+                "expected_backoff":{"blocks_to_swap":32, "vae_encode_tile_size":256,
+                                    "vae_decode_tile_size":256, "vae_overlap":127}
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let result = scheduler
+            .run_preview_stages(
+                &MediaTools::default(),
+                PreviewStagesRequest {
+                    hardware_tier: Some(HardwareTier::Gb16),
+                    source_media: SourceMedia::new(&source).unwrap(),
+                    sample: PreviewSample::new(ClipRange::new(0, 1000).unwrap()).unwrap(),
+                    stages: vec![seed],
+                    private_mode: PrivateMode(true),
+                    frame_samples: 1,
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        if always_oom {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("12400") && error.contains("OOM"), "{error}");
+        } else {
+            assert_eq!(result.unwrap().frames.len(), 1);
+        }
+        assert_eq!(store.job_count().unwrap(), 0);
+        assert_eq!(count_subdirs(&root.path().join("private")), 0);
     }
 }
 

@@ -1,3 +1,4 @@
+mod backoff;
 mod disk;
 mod gpu;
 mod publish;
@@ -32,9 +33,8 @@ use crate::{
 };
 use hinomo_core::{
     domain::{
-        BatchConstraint, CheckpointMode, Job, OomBackoffPolicy, OomDecision, OomParameters,
-        OutputArtifact, OutputArtifactKind, SourceMedia, Stage, SubtitleOutputOptions,
-        SubtitleTrack, TranslationLocation,
+        BatchConstraint, CheckpointMode, Job, OomBackoffPolicy, OutputArtifact, OutputArtifactKind,
+        SourceMedia, Stage, SubtitleOutputOptions, SubtitleTrack, TranslationLocation,
     },
     ipc::{EngineErrorCode, EventBody, IpcEvent, RunSpec},
     job::{JobBranch, JobState, JobStateMachine},
@@ -520,7 +520,7 @@ impl Scheduler {
                 &stage.params,
             )?;
             let validation = crate::pipeline::video_artifact_validation(stage.stage, &params)?;
-            let attempt = AttemptRequest {
+            let mut attempt = AttemptRequest {
                 command: stage.engine_command,
                 job_id: preview_id.clone(),
                 stage_id: format!("preview-{index}"),
@@ -542,34 +542,63 @@ impl Scheduler {
                 validation,
             };
 
-            let raw_report = if let Some(emit) = &mut on_progress {
-                let (tx, mut rx) = broadcast::channel::<IpcEvent>(256);
-                let supervisor = self.inner.supervisor.for_interactive_preview();
-                let execute = supervisor.execute_with_events(attempt, cancel.clone(), Some(tx));
-                let forward = async {
-                    loop {
-                        match rx.recv().await {
-                            Ok(event) => {
-                                if let EventBody::Progress { report } = event.body {
-                                    emit(&stage.engine_id, stage.stage, report);
+            let report = loop {
+                let raw_report = if let Some(emit) = &mut on_progress {
+                    let (tx, mut rx) = broadcast::channel::<IpcEvent>(256);
+                    let supervisor = self.inner.supervisor.for_interactive_preview();
+                    let execute =
+                        supervisor.execute_with_events(attempt.clone(), cancel.clone(), Some(tx));
+                    let forward = async {
+                        loop {
+                            match rx.recv().await {
+                                Ok(event) => {
+                                    if let EventBody::Progress { report } = event.body {
+                                        emit(&stage.engine_id, stage.stage, report);
+                                    }
                                 }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => break,
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => break,
                         }
-                    }
+                    };
+                    tokio::join!(execute, forward).0
+                } else {
+                    self.inner
+                        .supervisor
+                        .execute(attempt.clone(), cancel.clone())
+                        .await
                 };
-                tokio::join!(execute, forward).0
-            } else {
-                self.inner.supervisor.execute(attempt, cancel.clone()).await
-            };
-            let report = self
-                .inner
-                .accept_preview_attempt(&mut workspace, raw_report)?;
-            if report.available_before_mb.is_some() {
-                lease.confirm_recovered();
-            }
+                let report = self
+                    .inner
+                    .accept_preview_attempt(&mut workspace, raw_report)?;
+                if report.available_before_mb.is_some() {
+                    lease.confirm_recovered();
+                }
 
+                if stage.engine_id != crate::pipeline::UPSCALE_SEEDVR2_7B_ENGINE_ID
+                    || !matches!(
+                        &report.disposition,
+                        AttemptDisposition::Failed {
+                            code: EngineErrorCode::Oom,
+                            ..
+                        }
+                    )
+                {
+                    break report;
+                }
+                let number = attempt.spec.attempt;
+                backoff::after_oom(
+                    OomBackoffPolicy::for_engine(&stage.engine_id),
+                    number.get(),
+                    &mut attempt.spec.params,
+                    &report,
+                )
+                .map_err(|error| PipelineError::EngineFailed {
+                    code: "OOM".into(),
+                    message: error.to_string(),
+                })?;
+                attempt.spec.attempt = number.saturating_add(1);
+            };
             let artifact = match report.disposition {
                 AttemptDisposition::Completed(artifact) => artifact,
                 AttemptDisposition::Cancelled => {
@@ -708,6 +737,7 @@ impl SchedulerInner {
                 workspace.preserve_unconfirmed();
                 Err(PipelineError::GpuUnavailable)
             }
+            Err(SchedulerError::Vram(err)) => Err(PipelineError::Supervisor(err.into())),
             Err(_) => Err(PipelineError::EngineFailed {
                 code: "ENGINE_CRASH".into(),
                 message: "preview Engine execution failed".into(),
@@ -1547,73 +1577,13 @@ impl SchedulerInner {
                             code: EngineErrorCode::Oom,
                             ..
                         } => {
-                            let current: OomParameters =
-                                serde_json::from_value(Value::Object(params.clone()))
-                                    .map_err(|_| SchedulerError::InvalidJob)?;
-                            match stage.backoff.after_oom(attempt, current) {
-                                OomDecision::Retry(delta) => {
-                                    let reduced = serde_json::to_value(&delta.after)
-                                        .map_err(|_| SchedulerError::InvalidJob)?;
-                                    for (key, value) in reduced.as_object().unwrap() {
-                                        if !value.is_null() {
-                                            params.insert(key.clone(), value.clone());
-                                        }
-                                    }
-                                    if let Some(new_tile) = delta.after.tile_size {
-                                        if let Some(overlap) =
-                                            params.get("tile_overlap").and_then(Value::as_u64)
-                                        {
-                                            let max_overlap =
-                                                u64::from((new_tile / 2).saturating_sub(1));
-                                            if overlap > max_overlap {
-                                                params.insert(
-                                                    "tile_overlap".into(),
-                                                    serde_json::json!(max_overlap),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    let enc_tile = delta.after.vae_encode_tile_size.or_else(|| {
-                                        params
-                                            .get("vae_encode_tile_size")
-                                            .and_then(Value::as_u64)
-                                            .map(|v| v as u32)
-                                    });
-                                    let dec_tile = delta.after.vae_decode_tile_size.or_else(|| {
-                                        params
-                                            .get("vae_decode_tile_size")
-                                            .and_then(Value::as_u64)
-                                            .map(|v| v as u32)
-                                    });
-                                    let min_vae_tile = match (enc_tile, dec_tile) {
-                                        (Some(a), Some(b)) => Some(a.min(b)),
-                                        (Some(a), None) | (None, Some(a)) => Some(a),
-                                        (None, None) => None,
-                                    };
-                                    if let Some(min_tile) = min_vae_tile {
-                                        if let Some(overlap) =
-                                            params.get("vae_overlap").and_then(Value::as_u64)
-                                        {
-                                            let max_overlap =
-                                                u64::from((min_tile / 2).saturating_sub(1));
-                                            if overlap > max_overlap {
-                                                params.insert(
-                                                    "vae_overlap".into(),
-                                                    serde_json::json!(max_overlap),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    params.insert(
-                                        "backoff".into(),
-                                        serde_json::to_value(&delta)
-                                            .map_err(|_| SchedulerError::InvalidJob)?,
-                                    );
-                                    backoff_delta = Some(delta);
-                                    attempt += 1;
-                                }
-                                OomDecision::Fail => return Err(SchedulerError::StageFailed),
-                            }
+                            backoff_delta = Some(backoff::after_oom(
+                                stage.backoff,
+                                attempt,
+                                &mut params,
+                                attempts.last().ok_or(SchedulerError::State)?,
+                            )?);
+                            attempt += 1;
                         }
                         AttemptDisposition::Cancelled => return Err(SchedulerError::Cancelled),
                         _ => return Err(SchedulerError::StageFailed),

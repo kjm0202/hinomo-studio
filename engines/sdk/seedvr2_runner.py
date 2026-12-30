@@ -650,11 +650,13 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
         if not rate:
             _invalid("source frame rate is unknown")
         total = estimate_total(source, stream, rate, clip)
-        session.progress(
-            0,
-            total,
-            f"loading {engine_id} (batch={batch_size})",
-        )
+        offload = ""
+        if engine_id == "upscale-seedvr2-7b" and not request["dry_run"]:
+            offload = (
+                f", CPU swap={request['blocks_to_swap']}"
+                f", VAE tiles={request['vae_encode_tile_size']}/{request['vae_decode_tile_size']}"
+            )
+        session.progress(0, total, f"loading {engine_id} (batch={batch_size}{offload})")
 
         in_width, in_height = stream.codec_context.width, stream.codec_context.height
         scale, output_size = resolve_target(request["target"], in_width, in_height)
@@ -703,7 +705,7 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
                 session.progress(
                     done,
                     max(total, done),
-                    f"{PROGRESS_MESSAGE} {batch_idx} ({engine_id})",
+                    f"{PROGRESS_MESSAGE} {batch_idx} ({engine_id}{offload})",
                 )
                 return True
 

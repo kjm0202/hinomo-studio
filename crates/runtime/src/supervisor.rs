@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 #[cfg(windows)]
 mod radeon_windows;
+mod seedvr2;
+pub use seedvr2::{seedvr2_offload_limits, SeedVr2Offload, SeedVr2OffloadLimits};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RecoveryError {
@@ -37,6 +39,8 @@ pub enum RecoveryError {
     QueryFailed,
     #[error("GPU memory recovery timed out")]
     Timeout,
+    #[error("SeedVR2 7B requires {required_mb} MiB free VRAM, last reading {available_mb} MiB. Close GPU applications or select SeedVR2 3B.")]
+    InsufficientVram { required_mb: u64, available_mb: u64 },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -563,43 +567,84 @@ pub async fn wait_for_vram(
     limit: Duration,
     interval: Duration,
 ) -> Result<u64, RecoveryError> {
-    wait_for_memory(monitor, required_mb, false, limit, interval)
+    wait_for_memory(monitor, required_mb, MemoryPolicy::Strict, limit, interval)
         .await
-        .map(|(free, _)| free)
+        .map(|(free, _, _)| free)
+}
+
+#[derive(Clone, Copy)]
+enum MemoryPolicy {
+    Strict,
+    Catalog,
+    Seed7b { output_pixels: Option<u64> },
+}
+
+impl MemoryPolicy {
+    fn budget(
+        self,
+        required_mb: u64,
+        gpu: Option<&GpuDeviceInfo>,
+    ) -> (u64, Option<SeedVr2Offload>) {
+        if matches!(self, Self::Strict) {
+            return (required_mb, None);
+        }
+        let normal = catalog_vram_floor(required_mb, gpu);
+        let Self::Seed7b {
+            output_pixels: Some(pixels),
+        } = self
+        else {
+            return (normal, None);
+        };
+        let Some(gpu) = gpu.filter(|gpu| gpu.available_vram_mb < normal) else {
+            return (normal, None);
+        };
+        let limits =
+            seedvr2_offload_limits(crate::pipeline::UPSCALE_SEEDVR2_7B_ENGINE_ID, Some(gpu));
+        match limits {
+            Some(limits) if (1..=limits.max_output_pixels).contains(&pixels) => (
+                limits.min_free_mb,
+                Some(SeedVr2Offload::for_free_mb(gpu.available_vram_mb)),
+            ),
+            _ => (normal, None),
+        }
+    }
 }
 
 async fn wait_for_memory(
     monitor: &dyn GpuMonitor,
     required_mb: u64,
-    catalog_minimum: bool,
+    policy: MemoryPolicy,
     limit: Duration,
     interval: Duration,
-) -> Result<(u64, Option<u32>), RecoveryError> {
+) -> Result<(u64, Option<u32>, Option<SeedVr2Offload>), RecoveryError> {
     let deadline = Instant::now() + limit;
+    let mut timeout = RecoveryError::Timeout;
     loop {
         let sample = async {
-            // Both figures must describe the same adapter at the same instant.
-            if let Some(gpu) = monitor.device_info().await {
-                let floor = if catalog_minimum {
-                    catalog_vram_floor(required_mb, Some(&gpu))
-                } else {
-                    required_mb
-                };
-                return Ok((gpu.available_vram_mb, floor, gpu.hip_device_index));
-            }
-            monitor
-                .available_vram_mb()
-                .await
-                .map(|mb| (mb, required_mb, None))
+            // Use one sample for admission, block swap and the HIP launch index.
+            let gpu = monitor.device_info().await;
+            let available = match &gpu {
+                Some(gpu) => gpu.available_vram_mb,
+                None => monitor.available_vram_mb().await?,
+            };
+            Ok::<_, RecoveryError>((available, gpu))
         };
-        let (available, floor, hip_index) = time::timeout_at(deadline, sample)
+        let (available, gpu) = time::timeout_at(deadline, sample)
             .await
-            .map_err(|_| RecoveryError::Timeout)??;
+            .map_err(|_| timeout.clone())??;
+        let (floor, offload) = policy.budget(required_mb, gpu.as_ref());
         if available >= floor {
-            return Ok((available, hip_index));
+            let hip_index = gpu.and_then(|gpu| gpu.hip_device_index);
+            return Ok((available, hip_index, offload));
+        }
+        if matches!(policy, MemoryPolicy::Seed7b { .. }) {
+            timeout = RecoveryError::InsufficientVram {
+                required_mb: floor,
+                available_mb: available,
+            };
         }
         if Instant::now() >= deadline {
-            return Err(RecoveryError::Timeout);
+            return Err(timeout);
         }
         time::sleep_until((Instant::now() + interval).min(deadline)).await;
     }
@@ -694,27 +739,35 @@ impl ValidatedArtifact {
         timeout: Duration,
     ) -> io::Result<()> {
         if let ArtifactValidation::Media(expectation) = validation {
-            let probe = tools.probe_command(&self.path);
-            let output = time::timeout(
-                timeout,
-                crate::background_command(probe.program)
-                    .args(probe.args)
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "artifact probe timed out"))??;
-            if !output.status.success() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "artifact probe failed",
-                ));
-            }
-            let info = hinomo_media::parse_ffprobe(&output.stdout).map_err(io::Error::other)?;
+            let info = probe_media(tools, &self.path, timeout).await?;
             expectation.validate(&info).map_err(io::Error::other)?;
         }
         Ok(())
     }
+}
+
+async fn probe_media(
+    tools: &MediaTools,
+    path: &Path,
+    timeout: Duration,
+) -> io::Result<hinomo_media::MediaInfo> {
+    let probe = tools.probe_command(path);
+    let output = time::timeout(
+        timeout,
+        crate::background_command(probe.program)
+            .args(probe.args)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "media probe timed out"))??;
+    if !output.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "media probe failed",
+        ));
+    }
+    hinomo_media::parse_ffprobe(&output.stdout).map_err(io::Error::other)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -737,6 +790,7 @@ pub struct AttemptReport {
     pub stderr_bytes: u64,
     pub tree_terminated: bool,
     pub available_before_mb: Option<u64>,
+    pub seedvr2_offload: Option<SeedVr2Offload>,
     pub oom_backoff: Option<OomBackoffDelta>,
     pub started_at: std::time::Instant,
     pub finished_at: std::time::Instant,
@@ -776,6 +830,32 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
+    async fn seed_output_pixels(&self, spec: &RunSpec) -> Option<u64> {
+        let scale = seedvr2::candidate_scale(&spec.params)?;
+        let path = spec.source_media.path().canonicalize().ok()?;
+        let info = probe_media(&self.media_tools.get(), &path, self.config.io_timeout)
+            .await
+            .ok()?;
+        let (width, height) = (u64::from(info.width), u64::from(info.height));
+        // An exact target overrides the preset scale. Match resolve_target in upscale_output.py.
+        let scale = if let Some(size) = spec.params.get("output_size") {
+            let target: crate::pipeline::UpscaleSize = serde_json::from_value(size.clone()).ok()?;
+            if [target.width, target.height]
+                .iter()
+                .any(|n| *n == 0 || n % 2 != 0)
+            {
+                return None;
+            }
+            [2, 4].into_iter().find(|&factor| {
+                u64::from(target.width) <= width * factor
+                    && u64::from(target.height) <= height * factor
+            })?
+        } else {
+            scale
+        };
+        (width * height).checked_mul(scale * scale)
+    }
+
     pub fn new(monitor: Arc<dyn GpuMonitor>, config: SupervisorConfig) -> Self {
         Self {
             monitor,
@@ -890,13 +970,33 @@ impl Supervisor {
             Some(probe) => probe,
             None => self.monitor.as_ref(),
         };
-        let (available, hip_index) = tokio::select! {
-            result = wait_for_memory(
-                monitor, request.required_vram_mb, catalog_minimum,
-                self.config.recovery_timeout, self.config.recovery_interval,
-            ) => result?,
+        let admission = async {
+            let policy = if !catalog_minimum {
+                MemoryPolicy::Strict
+            } else if engine_id == crate::pipeline::UPSCALE_SEEDVR2_7B_ENGINE_ID {
+                // Probe the actual stage input, including a resumed checkpoint.
+                // Missing metadata never lowers the normal admission threshold.
+                MemoryPolicy::Seed7b {
+                    output_pixels: self.seed_output_pixels(&request.spec).await,
+                }
+            } else {
+                MemoryPolicy::Catalog
+            };
+            wait_for_memory(
+                monitor,
+                request.required_vram_mb,
+                policy,
+                self.config.recovery_timeout,
+                self.config.recovery_interval,
+            )
+            .await
+        };
+        let (available, hip_index, seedvr2_offload) = tokio::select! {
+            result = admission => result?,
             _ = cancel.cancelled() => return Ok((cancelled_before_spawn(attempt_id), false)),
         };
+        let seedvr2_offload =
+            seedvr2_offload.map(|profile| profile.apply(&mut request.spec.params));
         if let (Some(_), Some(index)) = (bundled, hip_index) {
             request
                 .command
@@ -1095,6 +1195,7 @@ impl Supervisor {
                 stderr_bytes,
                 tree_terminated: true,
                 available_before_mb,
+                seedvr2_offload,
                 oom_backoff: None,
                 started_at,
                 finished_at,
@@ -1115,6 +1216,7 @@ fn cancelled_before_spawn(attempt_id: String) -> AttemptReport {
         stderr_bytes: 0,
         tree_terminated: true,
         available_before_mb: None,
+        seedvr2_offload: None,
         oom_backoff: None,
         started_at: now,
         finished_at: now,
@@ -1721,25 +1823,26 @@ mod tests {
         }
     }
 
+    struct Card(GpuDeviceInfo);
+    #[async_trait]
+    impl GpuMonitor for Card {
+        async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
+            Ok(self.0.available_vram_mb)
+        }
+        async fn device_info(&self) -> Option<GpuDeviceInfo> {
+            Some(self.0.clone())
+        }
+    }
+
     #[tokio::test]
     async fn radeon_catalog_preflight_checks_free_memory_and_preserves_strict_requests() {
-        struct Card(GpuDeviceInfo);
-        #[async_trait]
-        impl GpuMonitor for Card {
-            async fn available_vram_mb(&self) -> Result<u64, RecoveryError> {
-                Ok(self.0.available_vram_mb)
-            }
-            async fn device_info(&self) -> Option<GpuDeviceInfo> {
-                Some(self.0.clone())
-            }
-        }
         let short = Duration::from_millis(8);
         let interval = Duration::from_millis(1);
         for free in [16230, 15360, 15359, 0] {
             let gpu = Card(radeon(16364, free));
-            let result = wait_for_memory(&gpu, 16384, true, short, interval).await;
+            let result = wait_for_memory(&gpu, 16384, MemoryPolicy::Catalog, short, interval).await;
             if free >= 15360 {
-                assert_eq!(result, Ok((free, Some(1))));
+                assert_eq!(result, Ok((free, Some(1), None)));
             } else {
                 assert_eq!(result, Err(RecoveryError::Timeout));
             }
@@ -1749,6 +1852,79 @@ mod tests {
             wait_for_vram(&gpu, 16384, short, interval).await,
             Err(RecoveryError::Timeout)
         );
+    }
+
+    #[tokio::test]
+    async fn seed7b_uses_the_same_adapter_for_admission_and_block_swap() {
+        let policy = MemoryPolicy::Seed7b {
+            output_pixels: Some(1440 * 2560),
+        };
+        let short = Duration::from_millis(20);
+        for (free, swap, tile) in [
+            (15360, 0, 0),
+            (14908, 24, 512),
+            (13824, 24, 512),
+            (13823, 32, 512),
+            (12288, 32, 512),
+            (12287, 32, 256),
+            (11264, 32, 256),
+        ] {
+            let gpu = Card(radeon(16364, free));
+            let result = wait_for_memory(&gpu, 16384, policy, short, short).await;
+            let offload = (swap != 0).then_some(SeedVr2Offload {
+                blocks_to_swap: swap,
+                tile_limit: tile,
+            });
+            assert_eq!(result, Ok((free, Some(1), offload)));
+        }
+        let gpu = Card(GpuDeviceInfo {
+            vendor: GpuVendor::Nvidia,
+            hip_device_index: None,
+            ..radeon(12288, 11400)
+        });
+        assert_eq!(
+            wait_for_memory(&gpu, 16384, policy, short, short).await,
+            Ok((
+                11400,
+                None,
+                Some(SeedVr2Offload {
+                    blocks_to_swap: 32,
+                    tile_limit: 256
+                })
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn seed7b_keeps_safe_floors_for_unknown_media_and_reports_the_last_reading() {
+        let short = Duration::from_millis(5);
+        for (gpu, pixels, required_mb) in [
+            (radeon(16364, 11263), Some(1440 * 2560), 11264),
+            (radeon(16364, 14908), None, 15360),
+            (radeon(16364, 14908), Some(0), 15360),
+            (radeon(16364, 14908), Some(3840 * 2160), 15360),
+            (radeon(11264, 11264), Some(720 * 1280), 16384),
+            (
+                GpuDeviceInfo {
+                    vendor: GpuVendor::Unknown,
+                    ..radeon(16364, 14908)
+                },
+                Some(1440 * 2560),
+                16384,
+            ),
+        ] {
+            let available_mb = gpu.available_vram_mb;
+            let policy = MemoryPolicy::Seed7b {
+                output_pixels: pixels,
+            };
+            assert_eq!(
+                wait_for_memory(&Card(gpu), 16384, policy, short, short).await,
+                Err(RecoveryError::InsufficientVram {
+                    required_mb,
+                    available_mb
+                })
+            );
+        }
     }
 
     const SAMPLE_HIP_INFO: &str = r#"

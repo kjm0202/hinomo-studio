@@ -1,5 +1,5 @@
 use super::SchedulerError;
-use crate::supervisor::{AttemptReport, Supervisor};
+use crate::supervisor::{AttemptReport, RecoveryError, Supervisor, SupervisorError};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -114,6 +114,9 @@ impl GpuGate {
             Ok(_) | Err(crate::supervisor::SupervisorError::TreeTermination) => {
                 self.block_tree(workspace);
                 Err(SchedulerError::GpuUnavailable)
+            }
+            Err(SupervisorError::Gpu(err @ RecoveryError::InsufficientVram { .. })) => {
+                Err(SchedulerError::Vram(err))
             }
             Err(_) => Err(SchedulerError::StageFailed),
         }
