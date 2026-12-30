@@ -323,11 +323,20 @@ export const openJobOutput = (jobId: string, index: number, folder: boolean) =>
 export const setCheckpointRetention = (days: number) =>
   invoke<void>("set_checkpoint_retention", { days });
 
-export async function probeMedia(path: string): Promise<ProbeMediaResponse> {
+export const startCheckpointPlayback = (file: CheckpointFile, startMs: number) =>
+  invoke<string>("start_checkpoint_playback", { file, startMs });
+
+export const readCheckpointPlayback = (session: string) =>
+  invoke<ArrayBuffer>("read_checkpoint_playback", { session });
+
+export const stopCheckpointPlayback = (session: string) =>
+  invoke<void>("stop_checkpoint_playback", { session });
+
+export async function probeMedia(path: string, fromStart = false): Promise<ProbeMediaResponse> {
   if (!isTauriRuntime()) {
     requireTauri("Media probing");
   }
-  return invoke<ProbeMediaResponse>("probe_media", { path });
+  return invoke<ProbeMediaResponse>("probe_media", { path, fromStart });
 }
 
 export async function extractPreviewFrame(
