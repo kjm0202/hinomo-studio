@@ -41,7 +41,7 @@ These screenshots show the actual frontend with simulated desktop responses. The
 |---|---|
 | Mosaic restoration | Choose a kukkiri model and adjust sensitivity. |
 | Watermark removal | Draw a mask or use ProPainterX detection and keep zones. |
-| Upscaling | Choose an engine and adjust tile size or batch settings. |
+| Upscaling | Choose 1.5×, 2×, 3×, 4× or an exact output resolution. Adjust tile size or batch settings. |
 | Subtitles and translation | Transcribe speech, translate subtitle tracks and apply a glossary. A configured local profile can retry failed remote chunks. |
 | Media pipeline | Reorder stages, select a clip and compare a 1–5 second sample. Resume from lossless FFV1 checkpoints and export with NVENC or AMF and original audio passthrough. |
 | Engine settings | One-click setup suggests default paths. Choose custom locations, link existing folders and check upstream update alerts. |
@@ -180,6 +180,7 @@ Hinomo Studio/
 |   |   |-- seedvr2_runner.py
 |   |   |-- test_cli_progress.py
 |   |   |-- test_watermark_detect.py
+|   |   |-- upscale_output.py
 |   |   |-- upscale_weights.json
 |   |   `-- watermark_detect.py
 |   |-- stt-kotoba-whisper/
@@ -247,6 +248,12 @@ The [catalog](catalog/engines.toml) covers 11 executable adapters, a user-provid
 | Upscale | NVIDIA RTX Video SDK (BYOB) | 4,096 | BYOB, Windows only |
 | Speech | Kotoba-Whisper (faster-whisper) | 4,096 | Adapter |
 | Speech | WhisperX | 6,144 | Adapter |
+
+### Upscaling output resolution
+
+Open **Pipeline → Upscaling → Output resolution** for TSPAN, FlashVSR+ or SeedVR2 (3B or 7B). For 1280×720 → 1920×1080 choose **1.5×**. The engine runs at 2×, then reduces the complete frame with Lanczos. **3×** uses a 4× pass the same way. Native 2× and 4× skip resampling. Plan for the memory cost of the AI pass.
+
+**Custom resolution** accepts positive even dimensions up to 4× each input dimension. The engine picks the smallest model scale that covers both. Load a video to link width and height or turn off **Keep source aspect ratio** to stretch the frame. In a batch, scale factors apply per file and round to the nearest even pixel. A custom size is fixed across the batch.
 
 ### Radeon detection and VRAM checks on Windows
 
@@ -333,7 +340,7 @@ The script remaps build paths, scans for local paths and account names, checks t
 
 ## Verification Scope & Platform Support
 
-The suite contains 49 Node tests, 46 Python SDK tests and 342 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 315 Rust tests without a GPU. Three Python tests require additional PyTorch or ROCm resources. The optional `verify-portable-zip` job checks the release archive. Select CUDA or ROCm for [hardware verification](docs/GPU-VERIFICATION.md) to run 22 NVENC or 23 AMF tests followed by the corresponding LaMa end-to-end test.
+The suite contains 53 Node tests, 46 Python SDK tests and 345 Windows Rust tests. In [GitHub Actions](.github/workflows/ci.yml), `verify-core` runs 318 Rust tests without a GPU. Three Python tests require additional PyTorch or ROCm resources. The optional `verify-portable-zip` job checks the release archive. Select CUDA or ROCm for [hardware verification](docs/GPU-VERIFICATION.md) to run 22 NVENC or 23 AMF tests followed by the corresponding LaMa end-to-end test.
 
 The runtime notice check compares all 215 external Windows Rust crates with the license inventory. See the release notes for measured results and the limits of the verification.
 

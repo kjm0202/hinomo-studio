@@ -4,7 +4,8 @@ use hinomo_media::{MediaInfo, NvencCodec, VideoEncoderBackend};
 use hinomo_runtime::catalog::ResourceKind;
 use hinomo_runtime::installer::WeightsState;
 use hinomo_runtime::pipeline::{
-    MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID, WATERMARK_LAMA_ENGINE_ID,
+    UpscaleSize, MOSAIC_KUKKIRI_KIYO_V4_ENGINE_ID, UPSCALE_TSPAN_ENGINE_ID,
+    WATERMARK_LAMA_ENGINE_ID,
 };
 use hinomo_runtime::privacy::{RecoveryInfo, RecoveryStage};
 use hinomo_runtime::supervisor::GpuVendor;
@@ -183,7 +184,9 @@ pub enum VideoStageInput {
         #[serde(default = "default_tspan_engine_id")]
         engine_id: String,
         #[serde(default)]
-        scale: Option<u32>,
+        scale: Option<f64>,
+        #[serde(default)]
+        output_size: Option<UpscaleSize>,
         #[serde(default)]
         tile_size: Option<u32>,
         #[serde(default)]

@@ -518,6 +518,7 @@ impl Scheduler {
                 request.hardware_tier,
                 &stage.params,
             )?;
+            let validation = crate::pipeline::video_artifact_validation(stage.stage, &params)?;
             let attempt = AttemptRequest {
                 command: stage.engine_command,
                 job_id: preview_id.clone(),
@@ -537,10 +538,7 @@ impl Scheduler {
                 } else {
                     required_vram_mb
                 },
-                validation: ArtifactValidation::Media(ArtifactExpectation {
-                    video_codec: Some("ffv1".into()),
-                    ..Default::default()
-                }),
+                validation,
             };
 
             let raw_report = if let Some(emit) = &mut on_progress {

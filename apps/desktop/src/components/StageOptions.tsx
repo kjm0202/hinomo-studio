@@ -3,8 +3,12 @@ import { Selector } from "@astryxdesign/core/Selector";
 import { Switch } from "@astryxdesign/core/Switch";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Banner } from "@astryxdesign/core/Banner";
+import { HStack, StackItem } from "@astryxdesign/core/Layout";
+import { Text } from "@astryxdesign/core/Text";
 import { useTranslation } from "../lib/language";
 import type { MessageKey } from "../lib/i18n";
+import type { OutputSize } from "../lib/types";
+import { editSize, resolveUpscaleOutput, type UpscaleOutput } from "../lib/upscaleOutput";
 import type { detectionDefaults } from "../lib/watermarkDetection";
 
 export const painterDefaults = {
@@ -54,6 +58,81 @@ export function PainterOptions({ value, onChange }: SettingsProps<typeof painter
         value={value.fp16}
         onChange={(fp16) => onChange({ ...value, fp16 })}
       />
+    </>
+  );
+}
+
+export function UpscaleOutputOptions({
+  value, onChange, source,
+}: SettingsProps<UpscaleOutput> & { source: OutputSize | null }) {
+  const t = useTranslation();
+  const { size, error, nativeScale, usesLanczos, changesAspect } = resolveUpscaleOutput(value, source);
+  const custom = typeof value === "number" ? null : value;
+  return (
+    <>
+      <Selector
+        label={t("upscaleOutput")}
+        labelTooltip={t("upscaleOutputHint")}
+        value={custom ? "custom" : String(value)}
+        options={[
+          { label: t("scale15x"), value: "1.5" },
+          { label: t("scale2x"), value: "2" },
+          { label: t("scale3x"), value: "3" },
+          { label: t("scale4x"), value: "4" },
+          { label: t("customResolution"), value: "custom" },
+        ]}
+        onChange={(option) => {
+          if (option === "custom") {
+            onChange({
+              width: size ? String(size.width) : "",
+              height: size ? String(size.height) : "",
+              lockAspect: !!source,
+            });
+          } else {
+            const factor = Number(option);
+            if (factor === 1.5 || factor === 2 || factor === 3 || factor === 4) onChange(factor);
+          }
+        }}
+        size="sm"
+      />
+      {custom && (
+        <>
+          <HStack gap={2}>
+            {(["width", "height"] as const).map(axis => (
+              <StackItem key={axis} size="fill">
+                <TextInput
+                  label={t(axis === "width" ? "outputWidth" : "outputHeight")}
+                  value={custom[axis]}
+                  placeholder={axis === "width" ? "1920" : "1080"}
+                  inputMode="numeric"
+                  size="sm"
+                  onChange={text => onChange(editSize(custom, source, axis, text.trim()))}
+                />
+              </StackItem>
+            ))}
+          </HStack>
+          {source && (
+            <Switch
+              label={t("keepAspect")}
+              value={custom.lockAspect}
+              size="sm"
+              labelPosition="start"
+              labelSpacing="spread"
+              onChange={lockAspect => onChange(editSize({ ...custom, lockAspect }, source, "width", custom.width))}
+            />
+          )}
+        </>
+      )}
+      {error ? <Banner status="error" title={t(error)} /> : (
+        <>
+          {changesAspect && <Banner status="warning" title={t("aspectChange")} />}
+          {nativeScale && (
+            <Text type="supporting" color="secondary">
+              AI {nativeScale}×{usesLanczos && " → Lanczos"}{size && ` → ${size.width} × ${size.height}`}
+            </Text>
+          )}
+        </>
+      )}
     </>
   );
 }

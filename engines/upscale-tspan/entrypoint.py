@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 import hinomo_ipc  # noqa: E402  (redirects fd 1 on import; must precede every native library)
 import hinomo_device  # noqa: E402
+from upscale_output import EngineFailure, finish_frame, invalid as _invalid, parse_target, resolve_target
 
 import hashlib  # noqa: E402
 import json  # noqa: E402
@@ -18,11 +19,9 @@ from fractions import Fraction  # noqa: E402
 from functools import lru_cache  # noqa: E402
 
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
-SCALES = (2, 4)
 DEVICES = hinomo_device.DEVICES
 MIN_TILE_SIZE = 64
 MAX_TILE_SIZE = 2048
-DEFAULT_SCALE = 2
 DEFAULT_TILE_SIZE = 512
 DEFAULT_TILE_OVERLAP = 32
 PROGRESS_INTERVAL_SECONDS = 0.25
@@ -46,16 +45,6 @@ DEFAULT_MODEL_SOURCES = {
 }
 
 
-class EngineFailure(Exception):
-    def __init__(self, code, message):
-        super().__init__(message)
-        self.code = code
-
-
-def _invalid(message):
-    raise EngineFailure("INVALID_INPUT", message)
-
-
 def parse_request(spec):
     params = spec["params"]
     source = Path(spec["source_media"])
@@ -67,9 +56,7 @@ def parse_request(spec):
     if output.exists():
         _invalid("output path already exists")
 
-    scale = params.get("scale", DEFAULT_SCALE)
-    if type(scale) is not int or scale not in SCALES:
-        _invalid("params.scale must be 2 or 4")
+    target = parse_target(params)
 
     tile_size = params.get("tile_size", DEFAULT_TILE_SIZE)
     if type(tile_size) is not int or not (MIN_TILE_SIZE <= tile_size <= MAX_TILE_SIZE):
@@ -100,7 +87,7 @@ def parse_request(spec):
     return {
         "source": source,
         "output": output,
-        "scale": scale,
+        "target": target,
         "tile_size": tile_size,
         "tile_overlap": tile_overlap,
         "device": device,
@@ -289,9 +276,8 @@ def build_gfx1030_span(model, torch, device, numpy, tile_size, overlap):
     return upscale
 
 
-def build_spandrel_upscaler(request, numpy, weights=None):
-    if weights is None:
-        weights = resolve_weights(request)
+def build_spandrel_upscaler(request, numpy):
+    weights = resolve_weights(request)
 
     try:
         import torch
@@ -393,11 +379,10 @@ def estimate_total(container, stream, rate, clip_range):
 
 
 def encode_frames(session, request, modules, upscaler_factory):
-    av, _, _ = modules
+    av, cv2, _ = modules
     output = request["output"]
     codec = CODECS[output.suffix.lower()]
     clip = request["clip_range"]
-    scale = request["scale"]
     start_seconds = clip["start_ms"] / 1000.0 if clip else 0.0
     end_seconds = clip["end_ms"] / 1000.0 if clip else math.inf
 
@@ -417,12 +402,9 @@ def encode_frames(session, request, modules, upscaler_factory):
         total = estimate_total(source, stream, rate, clip)
         session.progress(0, total, "loading model")
 
-        upscale = upscaler_factory()
         in_width, in_height = stream.codec_context.width, stream.codec_context.height
-        out_width, out_height = in_width * scale, in_height * scale
-        if codec == "libx264":
-            out_width -= out_width % 2
-            out_height -= out_height % 2
+        scale, output_size = resolve_target(request["target"], in_width, in_height)
+        upscale = upscaler_factory(scale)
         if clip:
             source.seek(clip["start_ms"] * 1000, backward=True)
 
@@ -430,7 +412,7 @@ def encode_frames(session, request, modules, upscaler_factory):
         with av.open(str(output), "w") as sink:
             video = sink.add_stream(codec, rate=rate)
             context = video.codec_context
-            context.width, context.height = out_width, out_height
+            context.width, context.height = output_size
             if codec == "ffv1":
                 context.pix_fmt = "bgr0"
                 context.options = {"level": "3", "slicecrc": "1"}
@@ -453,7 +435,7 @@ def encode_frames(session, request, modules, upscaler_factory):
                 upscaled = upscale(pixels, session)
                 if upscaled is None or session.cancelled.is_set():
                     return False
-                upscaled = upscaled[:out_height, :out_width]
+                upscaled = finish_frame(upscaled, output_size, cv2)
                 frame = av.VideoFrame.from_ndarray(upscaled, format="rgb24").reformat(format=context.pix_fmt)
                 frame.pts, frame.time_base = done, time_base
                 for packet in video.encode(frame):
@@ -474,13 +456,12 @@ def encode_frames(session, request, modules, upscaler_factory):
 
 
 def run(session, request):
-    weights = None if request["dry_run"] else resolve_weights(request)
     modules = load_modules()
     _, cv2, numpy = modules
     if request["dry_run"]:
-        factory = lambda: build_dry_run_upscaler(request["scale"], cv2)
+        factory = lambda scale: build_dry_run_upscaler(scale, cv2)
     else:
-        factory = lambda: build_spandrel_upscaler(request, numpy, weights)
+        factory = lambda scale: build_spandrel_upscaler({**request, "scale": scale}, numpy)
     finished = False
     try:
         finished = encode_frames(session, request, modules, factory)

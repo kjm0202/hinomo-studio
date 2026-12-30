@@ -224,7 +224,7 @@ async fn default_three_stage_pipeline_with_clip_range_audio_and_cleanup() {
             VideoStageSpec::upscale_tspan(
                 engine_cmd("engines/upscale-tspan/entrypoint.py"),
                 UpscaleTspanParams {
-                    scale: 2,
+                    scale: 2.0,
                     dry_run_upscale: true,
                     ..UpscaleTspanParams::for_tier(HardwareTier::Gb16)
                 },
@@ -349,7 +349,7 @@ async fn custom_stage_order_executes_in_specified_order() {
             VideoStageSpec::upscale_tspan(
                 engine_cmd("engines/upscale-tspan/entrypoint.py"),
                 UpscaleTspanParams {
-                    scale: 2,
+                    scale: 2.0,
                     dry_run_upscale: true,
                     ..UpscaleTspanParams::for_tier(HardwareTier::Gb12)
                 },
@@ -514,7 +514,7 @@ runpy.run_path({target:?}, run_name="__main__")
             VideoStageSpec::upscale_tspan(
                 engine_cmd("engines/upscale-tspan/entrypoint.py"),
                 UpscaleTspanParams {
-                    scale: 2,
+                    scale: 2.0,
                     dry_run_upscale: true,
                     ..Default::default()
                 },

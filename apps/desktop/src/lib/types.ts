@@ -41,7 +41,8 @@ export interface HardwareTierInfo {
 
 export type MosaicSensitivity = "low" | "medium" | "high";
 
-export type TspanScale = 2 | 4;
+export type UpscaleFactor = 1.5 | 2 | 3 | 4;
+export type OutputSize = { width: number; height: number };
 
 export type WatermarkEngineId = "watermark-lama" | "watermark-propainterx" | "watermark-diffueraser";
 
@@ -112,7 +113,8 @@ export type VideoStageInput =
       sparse_ratio?: number;
       local_range?: number;
       color_fix?: boolean;
-      scale?: TspanScale;
+      scale?: UpscaleFactor;
+      output_size?: OutputSize;
       tile_size?: number;
       tile_overlap?: number;
       precision?: SeedVr2Precision;

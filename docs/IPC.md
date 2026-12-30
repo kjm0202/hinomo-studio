@@ -28,6 +28,16 @@ Hinomo Studio는 **Stage** 시도마다 독립 **Engine** 서브프로세스를 
 
 `spec.clip_range`는 생략하거나 `null`이면 Source Media 전체를 사용한다. 시간 단위는 정수 밀리초이며 `end_ms > start_ms`여야 한다. 출력은 Rust가 할당한 시도별 작업 디렉터리에 기록한다. Source Media는 읽기 전용으로 유지한다. 첫 시도에서 카탈로그 기본 파라미터와 명시적 파라미터를 합성하며 명시적 값이 우선한다. 재시도 시 `spec.attempt`는 2이며 `params`에는 실제로 줄어든 타일·배치 값과 `backoff.before` 및 `backoff.after` 기록을 넣는다. 이 변경 기록은 해당 시도의 `AttemptReport`에도 보존한다.
 
+### 업스케일링 출력 크기
+
+TSPAN, SeedVR2 3B·7B, FlashVSR+의 `params.scale`은 최종 배율이며 `1.5`, `2`(기본값), `3`, `4`를 지원한다. 각 변은 가장 가까운 짝수 픽셀로 반올림하며 중간값은 올린다. `params.output_size`가 있으면 배율보다 우선한다.
+
+```json
+{"output_size":{"width":1920,"height":1080}}
+```
+
+가로와 세로는 원본의 각 변의 4배 이하인 양의 짝수여야 한다. 엔진은 매 입력에서 두 변을 모두 충족하는 2배 또는 4배를 선택한다. 명시한 TSPAN 가중치도 이 배율과 일치해야 한다. 타일 합성과 색상 보정이 끝난 RGB 프레임을 저장하기 전에 목표 크기가 더 작을 때만 OpenCV `INTER_LANCZOS4`를 적용한다. 미리보기, 체크포인트와 모의 실행도 같은 규칙을 따른다. 유효하지 않은 크기는 `INVALID_INPUT`으로 거부한다.
+
 ## Python → Rust
 
 | `type` | 추가 필드 | 의미 |

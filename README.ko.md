@@ -41,7 +41,7 @@
 |---|---|
 | 모자이크 복원 | kukkiri 모델을 선택한 뒤 감도를 조절해 주세요. |
 | 워터마크 제거 | 직접 마스크를 그리거나 ProPainterX의 자동 탐지 기능과 보호 영역을 활용할 수 있습니다. |
-| 업스케일링 | 엔진을 선택한 뒤 타일 크기나 배치 설정을 조절해 주세요. |
+| 업스케일링 | 1.5배, 2배, 3배, 4배 중 선택하거나 출력 해상도를 직접 지정하고 타일 크기나 배치 설정을 조절할 수 있습니다. |
 | 자막 생성·번역 | 음성을 자막으로 변환하고 자막 트랙을 번역할 수 있습니다. 용어 사전도 적용할 수 있으며, 원격 번역에 실패한 구간은 설정해 둔 로컬 프로필로 다시 시도할 수 있습니다. |
 | 영상 처리 | 처리 단계의 순서와 구간을 정하고 1–5초 샘플을 비교해 보세요. 무손실 FFV1 체크포인트에서 작업을 재개할 수 있습니다. 영상은 NVENC 또는 AMF로 인코딩하고 원본 오디오는 그대로 복사합니다. |
 | 엔진 설정 | 원클릭 설치 시 기본 경로를 추천합니다. 설치 위치를 바꾸거나 기존 폴더를 연결하고 업스트림 업데이트 알림을 확인할 수 있습니다. |
@@ -180,6 +180,7 @@ Hinomo Studio/
 |   |   |-- seedvr2_runner.py
 |   |   |-- test_cli_progress.py
 |   |   |-- test_watermark_detect.py
+|   |   |-- upscale_output.py
 |   |   |-- upscale_weights.json
 |   |   `-- watermark_detect.py
 |   |-- stt-kotoba-whisper/
@@ -247,6 +248,12 @@ Hinomo Studio/
 | 업스케일링 | NVIDIA RTX Video SDK (BYOB) | 4,096 | BYOB, Windows 전용 |
 | 음성 인식 | Kotoba-Whisper (faster-whisper) | 4,096 | 어댑터 |
 | 음성 인식 | WhisperX | 6,144 | 어댑터 |
+
+### 업스케일링 출력 해상도
+
+TSPAN, FlashVSR+, SeedVR2 3B·7B에서 **처리 단계 → 해상도 향상 → 출력 해상도**를 열어 주세요. 1280×720 영상을 1920×1080으로 만들려면 **1.5배 확대**를 선택하세요. AI로 2배 확대한 프레임 전체를 Lanczos로 줄입니다. **3배 확대**는 같은 방식으로 4배 모델을 사용합니다. 2배와 4배는 추가 축소 없이 저장합니다. 필요한 메모리는 AI가 처리하는 배율을 기준으로 잡아 주세요.
+
+**해상도 직접 지정**에서는 가로와 세로를 각각 원본의 4배 이내에서 양의 짝수로 입력하세요. 두 변을 모두 충족하는 가장 작은 AI 배율을 사용합니다. 영상을 불러오면 가로와 세로가 연동됩니다. **원본 화면 비율 유지**를 끄면 입력한 비율에 맞춰 영상이 늘어나거나 눌립니다. 일괄 처리 시 배율은 파일마다 계산해 가장 가까운 짝수 픽셀로 반올림하고, 직접 지정한 해상도는 모든 파일에 동일하게 적용합니다.
 
 ### Windows에서 Radeon 감지와 VRAM 검사
 
@@ -333,7 +340,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package-portable-zip.ps1
 
 ## 검증 범위 및 플랫폼 지원
 
-자동화 검사는 Node 49건, Python SDK 46건, Windows Rust 342건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 315건을 실행합니다. Python 테스트 중 3건은 PyTorch 또는 ROCm 환경이 추가로 필요합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사합니다. [GPU 검증](docs/GPU-VERIFICATION.md)에서는 CUDA 또는 ROCm을 선택해 NVENC 22건 또는 AMF 23건과 해당 환경의 LaMa 종단 간 테스트 1건을 실행합니다.
+자동화 검사는 Node 53건, Python SDK 46건, Windows Rust 345건을 대상으로 합니다. [GitHub Actions](.github/workflows/ci.yml)의 `verify-core`는 GPU 없이 Rust 318건을 실행합니다. Python 테스트 중 3건은 PyTorch 또는 ROCm 환경이 추가로 필요합니다. 선택 작업인 `verify-portable-zip`은 배포 ZIP을 검사합니다. [GPU 검증](docs/GPU-VERIFICATION.md)에서는 CUDA 또는 ROCm을 선택해 NVENC 22건 또는 AMF 23건과 해당 환경의 LaMa 종단 간 테스트 1건을 실행합니다.
 
 런타임 라이선스 고지 검사는 Windows용 Rust 외부 크레이트 215개를 고지 목록과 대조합니다. 실제 검증 결과와 미확인 범위는 릴리스 노트에서 확인할 수 있습니다.
 

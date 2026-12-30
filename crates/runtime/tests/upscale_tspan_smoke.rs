@@ -165,9 +165,24 @@ async fn invalid_payloads_are_rejected_with_invalid_input() {
     fs::write(&file_source, b"not a video").unwrap();
     let cases: Vec<(&str, PathBuf, Value)> = vec![
         ("out.mkv", file_source.clone(), json!({"scale": 1})),
-        ("out.mkv", file_source.clone(), json!({"scale": 3})),
+        ("out.mkv", file_source.clone(), json!({"scale": 2.5})),
         ("out.mkv", file_source.clone(), json!({"scale": "2"})),
         ("out.mkv", file_source.clone(), json!({"scale": true})),
+        (
+            "out.mkv",
+            file_source.clone(),
+            json!({"output_size":{"width":240}}),
+        ),
+        (
+            "out.mkv",
+            file_source.clone(),
+            json!({"output_size":{"width":241, "height":144}}),
+        ),
+        (
+            "out.mkv",
+            file_source.clone(),
+            json!({"output_size":{"width":240, "height":0}}),
+        ),
         ("out.mkv", file_source.clone(), json!({"tile_size": 32})),
         ("out.mkv", file_source.clone(), json!({"tile_size": 4096})),
         ("out.mkv", file_source.clone(), json!({"tile_size": "512"})),
@@ -258,6 +273,89 @@ async fn dry_run_upscale_writes_exact_2x_and_4x_ffv1_and_mp4_with_progress() {
         assert!(progress.windows(2).all(|pair| pair[0].0 <= pair[1].0));
         verify_upscaled_video(artifact.path(), codec, expected_w, expected_h, 24);
     }
+}
+
+#[tokio::test]
+async fn lanczos_resizes_the_whole_native_frame_and_never_enlarges_it() {
+    if !video_dependencies_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = make_source(root.path(), 3);
+    for (mut params, native, width, height) in [
+        (json!({"scale": 1.5}), 2, 240, 144),
+        (json!({"scale": 3}), 4, 480, 288),
+        (
+            json!({"scale":4, "output_size":{"width":288,"height":172}}),
+            2,
+            288,
+            172,
+        ),
+        (
+            json!({"scale":2, "output_size":{"width":320,"height":200}}),
+            4,
+            320,
+            200,
+        ),
+    ] {
+        params["dry_run_upscale"] = json!(true);
+        let report = supervisor()
+            .execute(
+                request(root.path(), &source, "scaled.mkv", None, params),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let AttemptDisposition::Completed(artifact) = &report.disposition else {
+            panic!("{:?}", report.disposition);
+        };
+        verify_upscaled_video(artifact.path(), "ffv1", width, height, 3);
+        let check = Command::new(python())
+            .args([
+                "-c",
+                r#"
+import av, cv2, numpy as np, sys
+scale, width, height = map(int, sys.argv[3:])
+with av.open(sys.argv[1]) as src, av.open(sys.argv[2]) as dst:
+    for before, after in zip(src.decode(video=0), dst.decode(video=0), strict=True):
+        rgb = before.to_ndarray(format="rgb24")
+        model = cv2.resize(rgb, (160 * scale, 96 * scale), interpolation=cv2.INTER_CUBIC)
+        expected = cv2.resize(model, (width, height), interpolation=cv2.INTER_LANCZOS4)
+        np.testing.assert_array_equal(after.to_ndarray(format="rgb24"), expected)
+"#,
+            ])
+            .arg(&source)
+            .arg(artifact.path())
+            .args([native.to_string(), width.to_string(), height.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+    let report = supervisor()
+        .execute(
+            request(
+                root.path(),
+                &source,
+                "too-large.mkv",
+                None,
+                json!({"output_size":{"width":642,"height":384}, "dry_run_upscale":true}),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.disposition,
+        AttemptDisposition::Failed {
+            code: EngineErrorCode::InvalidInput,
+            ..
+        }
+    ));
+    assert!(!contains_file(root.path(), "too-large.mkv"));
 }
 
 #[tokio::test]

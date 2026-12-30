@@ -1971,6 +1971,66 @@ fn main() {
 }
 
 #[tokio::test]
+async fn preview_and_job_use_the_same_requested_upscale_output() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = test_runtime(dir.path());
+    let source = dir.path().join("source.mp4");
+    make_test_video(&source, 2);
+    let tier = HardwareTier::Gb16;
+    for (id, output, expected) in [
+        (UPSCALE_TSPAN_ENGINE_ID, json!({"scale":1.5}), (240, 180)),
+        (UPSCALE_SEEDVR2_3B_ENGINE_ID, json!({"scale":3}), (480, 360)),
+        (
+            UPSCALE_SEEDVR2_7B_ENGINE_ID,
+            json!({"output_size":{"width":256,"height":192}}),
+            (256, 192),
+        ),
+        (
+            UPSCALE_FLASHVSR_PLUS_ENGINE_ID,
+            json!({"output_size":{"width":384,"height":288}}),
+            (384, 288),
+        ),
+    ] {
+        runtime.engine_command_overrides.insert(
+            id.into(),
+            EngineCommand {
+                env: Default::default(),
+                program: python_for_tests(),
+                args: vec![test_engines_dir()
+                    .join(id)
+                    .join("entrypoint.py")
+                    .into_os_string()],
+            },
+        );
+        let mut stage = json!({"stage":"upscaling", "engine_id":id, "dry_run_upscale":true});
+        stage
+            .as_object_mut()
+            .unwrap()
+            .extend(output.as_object().unwrap().clone());
+        let input = serde_json::from_value(json!({
+            "source_path":source, "output_directory":"out", "hardware_tier":tier, "stages":[stage]
+        }))
+        .unwrap();
+        let (_, specs) = runtime.build_stage_specs(&input).unwrap();
+        for (key, value) in output.as_object().unwrap() {
+            assert_eq!(&specs[0].params[key], value, "{id} {key}");
+        }
+        let preview = runtime
+            .run_preview_sample(
+                serde_json::from_value(json!({
+                    "source_path":source, "start_ms":0, "end_ms":1000, "frame_samples":1,
+                    "hardware_tier":tier, "stages":[stage]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!((preview.width, preview.height), expected, "{id}");
+    }
+}
+
+#[tokio::test]
 async fn preview_applies_clip_once_and_runs_both_stages() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Arc::new(test_runtime(dir.path()));
@@ -2269,7 +2329,8 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
                         local_range: Default::default(),
                         color_fix: Default::default(),
                         engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
-                        scale: Some(2),
+                        scale: Some(2.0),
+                        output_size: None,
                         tile_size: Some(512),
                         tile_overlap: Some(32),
                         precision: None,
@@ -2342,7 +2403,8 @@ async fn multistage_submit_job_runs_default_and_custom_stage_orders() {
                         local_range: Default::default(),
                         color_fix: Default::default(),
                         engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
-                        scale: Some(2),
+                        scale: Some(2.0),
+                        output_size: None,
                         tile_size: Some(256),
                         tile_overlap: Some(32),
                         precision: None,
@@ -2553,7 +2615,8 @@ runpy.run_path({target:?}, run_name="__main__")
                         local_range: Default::default(),
                         color_fix: Default::default(),
                         engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
-                        scale: Some(2),
+                        scale: Some(2.0),
+                        output_size: None,
                         tile_size: Some(512),
                         tile_overlap: Some(32),
                         precision: None,
@@ -2957,6 +3020,7 @@ raise SystemExit(mod.run(session, mod.parse_request(spec)))
                     color_fix: Default::default(),
                     engine_id: UPSCALE_TSPAN_ENGINE_ID.into(),
                     scale: None,
+                    output_size: None,
                     tile_size: None,
                     tile_overlap: None,
                     precision: None,
@@ -4391,7 +4455,8 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
                 local_range: Default::default(),
                 color_fix: Default::default(),
                 engine_id: UPSCALE_SEEDVR2_3B_ENGINE_ID.into(),
-                scale: Some(2),
+                scale: Some(2.0),
+                output_size: None,
                 tile_size: None,
                 tile_overlap: None,
                 precision: Some("fp8".into()),
@@ -4429,7 +4494,8 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
             local_range: Default::default(),
             color_fix: Default::default(),
             engine_id: UPSCALE_SEEDVR2_7B_ENGINE_ID.into(),
-            scale: Some(2),
+            scale: Some(2.0),
+            output_size: None,
             tile_size: None,
             tile_overlap: None,
             precision: None,
@@ -4458,7 +4524,8 @@ fn m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size() {
                 local_range: Default::default(),
                 color_fix: Default::default(),
                 engine_id: engine_id.into(),
-                scale: Some(2),
+                scale: Some(2.0),
+                output_size: None,
                 tile_size: None,
                 tile_overlap: None,
                 precision: None,
@@ -4582,7 +4649,8 @@ async fn m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2() {
                         local_range: Default::default(),
                         color_fix: Default::default(),
                         engine_id: UPSCALE_SEEDVR2_3B_ENGINE_ID.into(),
-                        scale: Some(2),
+                        scale: Some(2.0),
+                        output_size: None,
                         tile_size: None,
                         tile_overlap: None,
                         precision: Some("fp8".into()),

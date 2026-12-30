@@ -1,5 +1,5 @@
 import { stageNames } from "../../lib/language";
-import { PainterOptions, DetectionOptions, FlashOptions } from "../../components/StageOptions";
+import { PainterOptions, DetectionOptions, FlashOptions, UpscaleOutputOptions } from "../../components/StageOptions";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Divider } from "@astryxdesign/core/Divider";
@@ -12,7 +12,7 @@ import { Switch } from "@astryxdesign/core/Switch";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { ArrowDownIcon, ArrowUpIcon, CpuChipIcon, FilmIcon } from "@heroicons/react/24/outline";
-import type { EngineCatalogItem, TspanScale } from "../../lib/types";
+import type { EngineCatalogItem } from "../../lib/types";
 import {
   WATERMARK_ENGINE_OPTIONS, MOSAIC_ENGINE_OPTIONS, UPSCALE_ENGINE_OPTIONS, LTX_STAGED_MODE_OPTIONS,
   SEEDVR2_PRECISION_OPTIONS, SEEDVR2_COLOR_CORRECTION_OPTIONS, SEEDVR2_BATCH_SIZE_OPTIONS,
@@ -57,12 +57,13 @@ export function PipelineSettings({
     dryRunRestore, setDryRunRestore,
   } = mosaic;
   const {
-    flash, setFlash, upscaleEngineId, setUpscaleEngineId, tspanScale, setTspanScale, tspanTileSize, setTspanTileSize,
+    flash, setFlash, upscaleEngineId, setUpscaleEngineId, upscaleOutput, setUpscaleOutput, mediaInfo,
+    tspanTileSize, setTspanTileSize,
     tspanTileOverlap, setTspanTileOverlap, tspanModelPath, setTspanModelPath, seedPrecision,
     setSeedPrecision, seedColorCorrection, setSeedColorCorrection, seedEncodeTile,
     setSeedEncodeTile, seedDecodeTile, setSeedDecodeTile, seedVaeOverlap, setSeedVaeOverlap,
     seedBatchSize, setSeedBatchSize, seedBlocksToSwap, setSeedBlocksToSwap, seedModelPath,
-    setSeedModelPath, dryRunUpscale, setDryRunUpscale, scaleOptions, applySeedVr2Preset,
+    setSeedModelPath, dryRunUpscale, setDryRunUpscale, applySeedVr2Preset,
   } = upscale;
   const encoder = hardwareTierInfo?.encoder_backend;
   const encoderPrefix = encoder === "amf" ? "AMD VCE " : encoder === "nvenc" ? "NVENC " : "";
@@ -443,11 +444,7 @@ export function PipelineSettings({
                               val ===
                                 "upscale-seedvr2-7b")
                           ) {
-                            applySeedVr2Preset(
-                              hardwareTierInfo,
-                              val,
-                              false
-                            );
+                            applySeedVr2Preset(hardwareTierInfo, val);
                           }
                         }
                       }}
@@ -456,25 +453,11 @@ export function PipelineSettings({
                       }
                       size="sm"
                     />
-                    {upscaleEngineId !== "upscale-flashvsr-plus" && <Selector
-                      label="Upscale Factor"
-                      value={String(tspanScale)}
-                      onChange={(val) => {
-                        if (
-                          val === "2" ||
-                          val === "4"
-                        ) {
-                          markManualEdit();
-                          setTspanScale(
-                            Number(
-                              val
-                            ) as TspanScale
-                          );
-                        }
-                      }}
-                      options={scaleOptions}
-                      size="sm"
-                    />}
+                    <UpscaleOutputOptions
+                      value={upscaleOutput}
+                      onChange={manualChange(setUpscaleOutput)}
+                      source={mediaInfo}
+                    />
                     {upscaleEngineId === "upscale-flashvsr-plus" ? (
                       <FlashOptions value={flash} onChange={manualChange(setFlash)} />
                     ) : upscaleEngineId === "upscale-tspan" ? (

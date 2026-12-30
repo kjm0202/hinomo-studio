@@ -15,24 +15,15 @@ from fractions import Fraction
 from pathlib import Path
 import hinomo_device
 
+from upscale_output import EngineFailure, finish_frame, invalid as _invalid, parse_target, resolve_target
+
 CODECS = {".mkv": "ffv1", ".mp4": "libx264"}
-SCALES = (2, 4)
 PRECISIONS = ("fp8", "bf16", "fp16")
 ATTENTIONS = ("sdpa", "flash_attn")
 COLOR_CORRECTIONS = ("lab", "none")
 DEVICES = hinomo_device.DEVICES
 MIN_VAE_TILE = 128
 PROGRESS_MESSAGE = "upscale batch"
-
-
-class EngineFailure(Exception):
-    def __init__(self, code, message):
-        super().__init__(message)
-        self.code = code
-
-
-def _invalid(message):
-    raise EngineFailure("INVALID_INPUT", message)
 
 
 def parse_video_request(spec, defaults):
@@ -46,9 +37,7 @@ def parse_video_request(spec, defaults):
     if output.exists():
         _invalid("output path already exists")
 
-    scale = params.get("scale", defaults.get("scale", 2))
-    if type(scale) is not int or scale not in SCALES:
-        _invalid("params.scale must be 2 or 4")
+    target = parse_target(params, defaults.get("scale", 2))
 
     attention = params.get("attention", defaults.get("attention", "sdpa"))
     if type(attention) is not str or attention not in ATTENTIONS:
@@ -71,7 +60,7 @@ def parse_video_request(spec, defaults):
     return {
         "source": source,
         "output": output,
-        "scale": scale,
+        "target": target,
         "attention": attention,
         "model_path": model_path,
         "dry_run": dry_run,
@@ -639,11 +628,10 @@ def estimate_total(container, stream, rate, clip_range):
 
 
 def encode_frames(session, engine_id, request, modules, upscaler_factory):
-    av, _, _ = modules
+    av, cv2, _ = modules
     output = request["output"]
     codec = CODECS[output.suffix.lower()]
     clip = request["clip_range"]
-    scale = request["scale"]
     batch_size = request["batch_size"]
     start_seconds = clip["start_ms"] / 1000.0 if clip else 0.0
     end_seconds = clip["end_ms"] / 1000.0 if clip else math.inf
@@ -668,12 +656,9 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
             f"loading {engine_id} (batch={batch_size})",
         )
 
-        upscale_batch = upscaler_factory(total)
         in_width, in_height = stream.codec_context.width, stream.codec_context.height
-        out_width, out_height = in_width * scale, in_height * scale
-        if codec == "libx264":
-            out_width -= out_width % 2
-            out_height -= out_height % 2
+        scale, output_size = resolve_target(request["target"], in_width, in_height)
+        upscale_batch = upscaler_factory(scale, total)
         if clip:
             source.seek(clip["start_ms"] * 1000, backward=True)
 
@@ -681,7 +666,7 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
         with av.open(str(output), "w") as sink:
             video = sink.add_stream(codec, rate=rate)
             context = video.codec_context
-            context.width, context.height = out_width, out_height
+            context.width, context.height = output_size
             if codec == "ffv1":
                 context.pix_fmt = "bgr0"
                 context.options = {"level": "3", "slicecrc": "1"}
@@ -709,8 +694,8 @@ def encode_frames(session, engine_id, request, modules, upscaler_factory):
                 for upscaled in results:
                     if session.cancelled.is_set():
                         return False
-                    clipped = upscaled[:out_height, :out_width]
-                    frame = av.VideoFrame.from_ndarray(clipped, format="rgb24").reformat(format=context.pix_fmt)
+                    rgb = finish_frame(upscaled, output_size, cv2)
+                    frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format=context.pix_fmt)
                     frame.pts, frame.time_base = done, time_base
                     for packet in video.encode(frame):
                         sink.mux(packet)
@@ -755,12 +740,15 @@ def run(session, engine_id, request, prepare, build):
             return 0
     modules = load_modules()
     _, cv2, numpy = modules
-    if request["dry_run"]:
-        factory = lambda total: build_dry_run_batch_upscaler(request, cv2, numpy)
-    else:
-        def factory(total):
-            request["frame_total"] = total
-            return build(request, modules, model)
+
+    def factory(scale, total):
+        # Keep one request so a successful ROCm retry can persist its fallback.
+        request["scale"] = scale
+        request["frame_total"] = total
+        if request["dry_run"]:
+            return build_dry_run_batch_upscaler(request, cv2, numpy)
+        return build(request, modules, model)
+
     finished = False
     try:
         finished = encode_frames(session, engine_id, request, modules, factory)

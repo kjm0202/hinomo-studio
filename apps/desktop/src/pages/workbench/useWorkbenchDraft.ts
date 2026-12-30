@@ -4,6 +4,7 @@ import { painterPreset, recommendPreset, type PresetGoal } from "../../lib/hardw
 import { readPreferences, outputDirectoryBinding, updatePreferences, saveMaskPreset, deleteMaskPreset } from "../../lib/preferences";
 import { approvedFor, httpsOrigin, type RemoteApproval } from "../../lib/remoteApproval";
 import { detectionDefaults, detectionInput } from "../../lib/watermarkDetection";
+import { editSize, resolveUpscaleOutput, type UpscaleOutput } from "../../lib/upscaleOutput";
 import { flashDefaults, painterDefaults } from "../../components/StageOptions";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "@astryxdesign/core/Toast";
@@ -14,7 +15,7 @@ import {
 import type {
   EngineCatalogItem, HardwareTierInfo, LtxStagedMode, MediaInfo, MosaicEngineId, MosaicSensitivity,
   NormalizedMaskRegion, NvencCodec, OperationSnapshot, PreviewSampleResponse, SeedVr2ColorCorrection,
-  SeedVr2Precision, SttEngineId, SubtitleJobInput, SystemResourcesInfo, TspanScale, UpscaleEngineId,
+  SeedVr2Precision, SttEngineId, SubtitleJobInput, SystemResourcesInfo, UpscaleEngineId,
   VideoStage, VideoStageInput, WatermarkEngineId,
 } from "../../lib/types";
 import { DEFAULT_STAGE_ORDER, ENGINE_LABELS, type WorkbenchPageProps } from "./types";
@@ -138,7 +139,8 @@ export function useWorkbenchDraft({
 
   const [upscaleEngineId, setUpscaleEngineId] =
     useState<UpscaleEngineId>("upscale-tspan");
-  const [tspanScale, setTspanScale] = useState<TspanScale>(2);
+  const [upscaleOutput, setUpscaleOutput] = useState<UpscaleOutput>(2);
+  const output = resolveUpscaleOutput(upscaleOutput, mediaInfo);
   const [tspanTileSize, setTspanTileSize] = useState(512);
   const [tspanTileOverlap, setTspanTileOverlap] = useState(32);
   const [tspanModelPath, setTspanModelPath] = useState("");
@@ -222,14 +224,6 @@ export function useWorkbenchDraft({
     [t]
   );
 
-  const scaleOptions = useMemo(
-    () => [
-      { label: t("scale2x"), value: "2" },
-      { label: t("scale4x"), value: "4" },
-    ],
-    [t]
-  );
-
   const hasAnyInstalledEngine = useMemo(
     () => engines.some((engine) => engine.installed),
     [engines]
@@ -261,14 +255,10 @@ export function useWorkbenchDraft({
   const applySeedVr2Preset = useCallback(
     (
       info: HardwareTierInfo,
-      engineId: "upscale-seedvr2-3b" | "upscale-seedvr2-7b",
-      includeScale = false
+      engineId: "upscale-seedvr2-3b" | "upscale-seedvr2-7b"
     ) => {
       const preset = info.recommended_params[engineId];
       if (!preset) return;
-      if (includeScale && (preset.scale === 2 || preset.scale === 4)) {
-        setTspanScale(preset.scale);
-      }
       if (
         preset.precision === "fp8" ||
         preset.precision === "bf16" ||
@@ -367,9 +357,6 @@ export function useWorkbenchDraft({
 
       const tspanPreset = info.recommended_params["upscale-tspan"];
       if (tspanPreset) {
-        if (tspanPreset.scale === 2 || tspanPreset.scale === 4) {
-          setTspanScale(tspanPreset.scale);
-        }
         if (typeof tspanPreset.tile_size === "number") {
           setTspanTileSize(tspanPreset.tile_size);
         }
@@ -382,9 +369,9 @@ export function useWorkbenchDraft({
         enginesSelection.upscale === "upscale-seedvr2-3b" ||
         enginesSelection.upscale === "upscale-seedvr2-7b"
       ) {
-        applySeedVr2Preset(info, enginesSelection.upscale, true);
+        applySeedVr2Preset(info, enginesSelection.upscale);
       } else {
-        applySeedVr2Preset(info, "upscale-seedvr2-3b", true);
+        applySeedVr2Preset(info, "upscale-seedvr2-3b");
       }
     },
     [applySeedVr2Preset]
@@ -643,6 +630,8 @@ export function useWorkbenchDraft({
       const probed = await probeMedia(path);
       if (generation !== probeGeneration.current) return;
       setMediaInfo(probed.media_info);
+      setUpscaleOutput(current => typeof current === "number" || !current.lockAspect
+        ? current : editSize(current, probed.media_info, "width", current.width));
       setFrameDataUrl(probed.preview_frame_data_url);
       currentFrame.current = probed.preview_timestamp_ms;
       setFrameTimestampMs(probed.preview_timestamp_ms);
@@ -738,7 +727,6 @@ export function useWorkbenchDraft({
     setSeedDecodeTile(preset.tile);
     setSeedBatchSize(preset.batch);
     setSeedBlocksToSwap(preset.blocks);
-    setTspanScale(2);
     setFlash({ ...flashDefaults, mode: goal === "fast" ? "tiny" : "tiny-long" });
     setMosaicEngineId(preset.mosaic);
     setMosaicSensitivity(preset.mosaicSensitivity);
@@ -748,7 +736,7 @@ export function useWorkbenchDraft({
     const upscaleSettings = preset.upscale === "upscale-flashvsr-plus"
       ? (goal === "fast" ? "tiny" : "tiny-long")
       : preset.upscale === "upscale-tspan"
-        ? `2× · ${t("tile")} ${preset.tile}`
+        ? `${t("tile")} ${preset.tile}`
         : `${t("tile")} ${preset.tile} · ${t("batchSize")} ${preset.batch} · ${t("blocks")} ${preset.blocks}`;
     const sensitivity = `${t("sensitivity")} ${t(preset.mosaicSensitivity)}`;
     const summary = [t(goal), names, sensitivity, upscaleSettings].join(" · ");
@@ -817,18 +805,17 @@ export function useWorkbenchDraft({
             skip_check: mosaicSkipCheck,
             dry_run_restore: dryRunRestore,
           };
-        case "upscaling":
+        case "upscaling": {
+          const common = { stage, engine_id: upscaleEngineId, ...output.params, dry_run_upscale: dryRunUpscale } as const;
           if (upscaleEngineId === "upscale-flashvsr-plus") {
-            return { stage, engine_id: upscaleEngineId, ...flash, dry_run_upscale: dryRunUpscale };
+            return { ...common, ...flash };
           }
           if (
             upscaleEngineId === "upscale-seedvr2-3b" ||
             upscaleEngineId === "upscale-seedvr2-7b"
           ) {
             return {
-              stage: "upscaling",
-              engine_id: upscaleEngineId,
-              scale: tspanScale,
+              ...common,
               precision: seedPrecision,
               attention: "sdpa",
               color_correction: seedColorCorrection,
@@ -838,18 +825,15 @@ export function useWorkbenchDraft({
               batch_size: seedBatchSize,
               blocks_to_swap: seedBlocksToSwap,
               model_path: seedModelPath.trim() ? seedModelPath.trim() : null,
-              dry_run_upscale: dryRunUpscale,
             };
           }
           return {
-            stage: "upscaling",
-            engine_id: "upscale-tspan",
-            scale: tspanScale,
+            ...common,
             tile_size: tspanTileSize,
             tile_overlap: tspanTileOverlap,
             model_path: tspanModelPath.trim() ? tspanModelPath.trim() : null,
-            dry_run_upscale: dryRunUpscale,
           };
+        }
       }
     });
 
@@ -877,7 +861,7 @@ export function useWorkbenchDraft({
     useClipRange, durationMs, activeStageOrder, subtitleEnabled, isPainter, detection,
     autoDetect, keepZones, maskRegions, clipStartMs, clipEndMs,
     watermarkEnabled: enabledStages.watermark_removal,
-  });
+  }) ?? (enabledStages.upscaling ? output.error : null);
 
   const stageOptions = {
     hardware_tier: hardwareTierInfo?.tier ?? null,
@@ -907,12 +891,12 @@ export function useWorkbenchDraft({
       dryRunRestore, setDryRunRestore,
     },
     upscale: {
-      flash, setFlash, upscaleEngineId, setUpscaleEngineId, tspanScale, setTspanScale, tspanTileSize,
+      flash, setFlash, upscaleEngineId, setUpscaleEngineId, upscaleOutput, setUpscaleOutput, mediaInfo, tspanTileSize,
       setTspanTileSize, tspanTileOverlap, setTspanTileOverlap, tspanModelPath, setTspanModelPath,
       seedPrecision, setSeedPrecision, seedColorCorrection, setSeedColorCorrection, seedEncodeTile,
       setSeedEncodeTile, seedDecodeTile, setSeedDecodeTile, seedVaeOverlap, setSeedVaeOverlap,
       seedBatchSize, setSeedBatchSize, seedBlocksToSwap, setSeedBlocksToSwap, seedModelPath,
-      setSeedModelPath, dryRunUpscale, setDryRunUpscale, scaleOptions, applySeedVr2Preset,
+      setSeedModelPath, dryRunUpscale, setDryRunUpscale, applySeedVr2Preset,
     },
     pipeline: {
       t, hardwareTierInfo, stageOrder, enabledStages,
@@ -952,6 +936,7 @@ export function useWorkbenchDraft({
       sttEngineId, codec, setCodec, codecOptions, encoder, supportedCodecs, markManualEdit, manualChange,
       selectedEngineIdForStage, activeStageOrder, handleApplyTierPresets, handleBrowseOutputDir,
       applyPreset, lowVram,
+      outputSize: enabledStages.upscaling && !output.error ? output.size : null,
     },
     power: {
       showToast, powerAction, onlyIfAllSucceeded,

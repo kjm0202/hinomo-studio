@@ -2,6 +2,7 @@ import { installCandidates, isTrialStage } from "../../lib/engineSettings";
 import { estimatedWeights } from "../../components/OperationProgress";
 import { stageNames } from "../../lib/language";
 import { clipTime } from "../../lib/timecode";
+import { fitsUpscale } from "../../lib/upscaleOutput";
 import { sourceDirectory } from "../../lib/preferences";
 import { useState } from "react";
 import { formatDurationMs, isTauriRuntime, probeMedia, runPreviewSample, submitJob } from "../../lib/tauriBridge";
@@ -232,19 +233,29 @@ export function useWorkbenchActions({
     }
     setRemoteApproval(null);
     setIsSubmittingJob(true);
-    if (useClipRange && paths.length > 1) {
+    const target = stages.find(stage => stage.stage === "upscaling")?.output_size;
+    if ((useClipRange || target) && (!mediaInfo || paths.length > 1)) {
       const generation = probeGeneration.current;
+      const rejectBatch = (body: string) => {
+        showToast({ body, type: "error", uniqueID: "batch-validation" });
+        setIsSubmittingJob(false);
+      };
       try {
-        for (const path of paths.slice(1)) {
-          const { media_info } = await probeMedia(path);
-          if (generation !== probeGeneration.current || clipTime(endText, Math.round(media_info.duration_seconds * 1000)) === null) {
-            throw new Error(t("invalidRange"));
+        for (let i = mediaInfo ? 1 : 0; i < paths.length; i++) {
+          const { media_info } = await probeMedia(paths[i]);
+          if (generation !== probeGeneration.current) {
+            setIsSubmittingJob(false);
+            return;
+          }
+          if (target && !fitsUpscale(target, media_info, 4)) {
+            return rejectBatch(`#${i + 1} · ${media_info.width} × ${media_info.height} · ${t("outputTooLarge")}`);
+          }
+          if (useClipRange && clipTime(endText, Math.round(media_info.duration_seconds * 1000)) === null) {
+            return rejectBatch(t("invalidRange"));
           }
         }
       } catch {
-        showToast({ body: t("invalidRange"), type: "error", uniqueID: "batch-clip" });
-        setIsSubmittingJob(false);
-        return;
+        return rejectBatch(t("sourceRequired"));
       }
     }
     const ids: string[] = [];

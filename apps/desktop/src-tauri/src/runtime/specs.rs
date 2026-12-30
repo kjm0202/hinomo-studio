@@ -414,6 +414,7 @@ impl AppRuntime {
                     color_fix,
                     engine_id,
                     scale,
+                    output_size,
                     tile_size,
                     tile_overlap,
                     precision,
@@ -431,6 +432,7 @@ impl AppRuntime {
                         let command = self.resolve_engine_command(&engine_id)?;
                         let params = non_null_params(serde_json::json!({
                             "scale": scale,
+                            "output_size": output_size,
                             "tile_size": tile_size,
                             "tile_overlap": tile_overlap,
                             "attention": attention,
@@ -457,8 +459,8 @@ impl AppRuntime {
                         let effective_scale = scale.unwrap_or_else(|| {
                             defaults
                                 .get("scale")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(2) as u32
+                                .and_then(serde_json::Value::as_f64)
+                                .unwrap_or(2.0)
                         });
                         let effective_tile_size = tile_size.unwrap_or_else(|| {
                             defaults
@@ -474,6 +476,7 @@ impl AppRuntime {
                         });
                         UpscaleTspanParams {
                             scale: effective_scale,
+                            output_size,
                             tile_size: effective_tile_size,
                             tile_overlap: effective_tile_overlap,
                             model_path: model_path.clone(),
@@ -481,10 +484,10 @@ impl AppRuntime {
                         }
                         .validate()
                         .map_err(|error| error.to_string())?;
-                        let mut params = serde_json::Map::new();
-                        if let Some(scale) = scale {
-                            params.insert("scale".into(), serde_json::json!(scale));
-                        }
+                        let mut params = non_null_params(serde_json::json!({
+                            "scale": scale,
+                            "output_size": output_size,
+                        }));
                         if let Some(tile_size) = tile_size {
                             params.insert("tile_size".into(), serde_json::json!(tile_size));
                         }
@@ -521,9 +524,10 @@ impl AppRuntime {
                             scale: scale.unwrap_or_else(|| {
                                 defaults
                                     .get("scale")
-                                    .and_then(serde_json::Value::as_u64)
-                                    .unwrap_or(2) as u32
+                                    .and_then(serde_json::Value::as_f64)
+                                    .unwrap_or(2.0)
                             }),
+                            output_size,
                             precision: precision.clone().unwrap_or_else(|| {
                                 defaults
                                     .get("precision")
@@ -581,11 +585,11 @@ impl AppRuntime {
                             dry_run_upscale,
                         };
                         effective.validate().map_err(|error| error.to_string())?;
-                        let mut params = serde_json::Map::new();
-                        params.insert("batch_constraint".into(), serde_json::json!("4n+1"));
-                        if let Some(scale) = scale {
-                            params.insert("scale".into(), serde_json::json!(scale));
-                        }
+                        let mut params = non_null_params(serde_json::json!({
+                            "scale": scale,
+                            "output_size": output_size,
+                            "batch_constraint": "4n+1",
+                        }));
                         if let Some(precision) = precision {
                             params.insert("precision".into(), serde_json::json!(precision));
                         }

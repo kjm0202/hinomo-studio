@@ -96,6 +96,13 @@ async fn dry_run_emits_progress_and_result_with_decodable_video() {
     assert!(make.status.success(), "{make:?}");
     for (params, width, height) in [
         (json!({"dry_run_upscale": true}), "320", "192"),
+        (json!({"dry_run_upscale": true, "scale": 1.5}), "240", "144"),
+        (json!({"dry_run_upscale": true, "scale": 3}), "480", "288"),
+        (
+            json!({"dry_run_upscale": true, "output_size": {"width": 400, "height": 240}}),
+            "400",
+            "240",
+        ),
         (
             json!({"dry_run_upscale": true, "scale": 4, "mode": "tiny-long"}),
             "640",
@@ -169,7 +176,7 @@ async fn invalid_options_and_offline_missing_models_fail_before_native_imports()
             false,
             EngineErrorCode::InvalidInput,
         ),
-        (json!({"scale": 3}), false, EngineErrorCode::InvalidInput),
+        (json!({"scale": 2.5}), false, EngineErrorCode::InvalidInput),
         (
             json!({"tile_overlap": 256}),
             false,

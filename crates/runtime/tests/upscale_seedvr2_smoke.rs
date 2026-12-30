@@ -227,7 +227,7 @@ async fn rejects_non_4n_plus_1_batch_size_and_invalid_params() {
             "upscale-seedvr2-3b",
             "out.mkv",
             file_source.clone(),
-            json!({"scale": 3}),
+            json!({"scale": 2.5}),
         ),
         (
             "upscale-seedvr2-3b",
@@ -345,29 +345,31 @@ runpy.run_path(sys.argv[1], run_name='__main__')
 }
 
 #[tokio::test]
-async fn dry_run_upscale_3b_and_7b_write_exact_2x_and_4x_outputs() {
+async fn dry_run_upscale_3b_and_7b_write_exact_output_sizes() {
     if !video_dependencies_available() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
     // lama_video_tool creates 160x96 @ 24fps.
     let source = make_source(root.path(), 15);
-    for (engine_id, name, codec, scale, batch_size, expected_w, expected_h) in [
-        ("upscale-seedvr2-3b", "s3b_2x.mkv", "ffv1", 2, 5, 320, 192),
-        ("upscale-seedvr2-3b", "s3b_2x.mp4", "h264", 2, 5, 320, 192),
-        ("upscale-seedvr2-7b", "s7b_4x.mkv", "ffv1", 4, 1, 640, 384),
-        ("upscale-seedvr2-7b", "s7b_2x.mp4", "h264", 2, 5, 320, 192),
+    let three = "upscale-seedvr2-3b";
+    let seven = "upscale-seedvr2-7b";
+    let mut fractional = dry_run_params(2, 5);
+    fractional["scale"] = json!(1.5);
+    let mut custom = dry_run_params(2, 5);
+    custom["output_size"] = json!({"width": 272, "height": 164});
+    for (engine_id, name, codec, params, expected_w, expected_h) in [
+        (three, "s3b_2x.mkv", "ffv1", dry_run_params(2, 5), 320, 192),
+        (three, "s3b_2x.mp4", "h264", dry_run_params(2, 5), 320, 192),
+        (seven, "s7b_4x.mkv", "ffv1", dry_run_params(4, 1), 640, 384),
+        (seven, "s7b_2x.mp4", "h264", dry_run_params(2, 5), 320, 192),
+        (three, "s3b_15x.mkv", "ffv1", fractional, 240, 144),
+        (seven, "s7b_3x.mp4", "h264", dry_run_params(3, 5), 480, 288),
+        (three, "s3b_size.mkv", "ffv1", custom, 272, 164),
     ] {
         let report = supervisor()
             .execute(
-                request(
-                    engine_id,
-                    root.path(),
-                    &source,
-                    name,
-                    None,
-                    dry_run_params(scale, batch_size),
-                ),
+                request(engine_id, root.path(), &source, name, None, params),
                 CancellationToken::new(),
             )
             .await

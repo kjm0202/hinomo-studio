@@ -11,6 +11,7 @@ engines/sdk/cli_progress.py
 engines/sdk/hinomo_device.py
 engines/sdk/hinomo_ipc.py
 engines/sdk/seedvr2_runner.py
+engines/sdk/upscale_output.py
 engines/sdk/upscale_weights.json
 engines/sdk/watermark_detect.py
 engines/stt-kotoba-whisper/entrypoint.py
