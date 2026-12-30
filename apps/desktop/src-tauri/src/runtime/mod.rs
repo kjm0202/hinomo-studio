@@ -1,7 +1,9 @@
 mod dto;
 mod engines;
+mod intermediates;
 mod jobs;
 mod media;
+mod playback;
 mod power;
 mod specs;
 mod subtitles;
@@ -32,6 +34,7 @@ use hinomo_runtime::translate::{
     OpenAiTransport, TranslateError, TranslationRequest, TranslationResponse, TranslationService,
     TranslationTransport,
 };
+pub use intermediates::HistoryEntry;
 use jobs::ActiveJob;
 use power::PowerState;
 pub use power::{
@@ -71,6 +74,7 @@ pub struct AppRuntime {
     gpu_monitor: Arc<dyn GpuMonitor>,
     ffmpeg_install_lock: Arc<tokio::sync::Mutex<()>>,
     jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
+    playback: Mutex<Option<playback::Session>>,
     profile_lock: Mutex<()>,
     used_approvals: Mutex<HashSet<Uuid>>,
     protected_work: Arc<AtomicU64>,
@@ -188,6 +192,7 @@ impl AppRuntime {
             gpu_monitor,
             ffmpeg_install_lock: Arc::new(tokio::sync::Mutex::new(())),
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            playback: Mutex::default(),
             profile_lock: Mutex::new(()),
             used_approvals: Mutex::default(),
             protected_work: Arc::default(),

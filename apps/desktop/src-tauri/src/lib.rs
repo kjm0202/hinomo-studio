@@ -15,6 +15,7 @@ use crate::runtime::{
 use hinomo_runtime::{
     ffmpeg::FfmpegStatus,
     installer::{EngineInstallStatus, EnginePaths},
+    persistence::{CheckpointFile, JobStorage},
     portable, updates,
 };
 use std::{path::PathBuf, sync::Arc};
@@ -66,8 +67,11 @@ async fn cancel_power_action(state: State<'_, Arc<AppRuntime>>) -> Result<bool, 
 async fn probe_media(
     state: State<'_, Arc<AppRuntime>>,
     path: PathBuf,
+    from_start: Option<bool>,
 ) -> Result<ProbeMediaResponse, String> {
-    state.probe_media(path).await
+    state
+        .probe_with_frame(path, from_start.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -426,6 +430,100 @@ async fn discard_private_recovery_session(
 }
 
 #[tauri::command]
+async fn job_storage(state: State<'_, Arc<AppRuntime>>) -> Result<JobStorage, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.job_storage())
+        .await
+        .map_err(|_| "job_storage task failed".to_string())?
+}
+
+#[tauri::command]
+async fn start_checkpoint_playback(
+    state: State<'_, Arc<AppRuntime>>,
+    file: CheckpointFile,
+    start_ms: u64,
+) -> Result<String, String> {
+    state.inner().start_checkpoint_playback(file, start_ms)
+}
+
+#[tauri::command]
+async fn read_checkpoint_playback(
+    state: State<'_, Arc<AppRuntime>>,
+    session: String,
+) -> Result<tauri::ipc::Response, String> {
+    state
+        .read_checkpoint_playback(&session)
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+async fn stop_checkpoint_playback(
+    state: State<'_, Arc<AppRuntime>>,
+    session: String,
+) -> Result<(), String> {
+    state.stop_checkpoint_playback(&session)
+}
+
+#[tauri::command]
+async fn open_checkpoint_folder(
+    state: State<'_, Arc<AppRuntime>>,
+    file: CheckpointFile,
+) -> Result<(), String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.open_checkpoint_folder(file))
+        .await
+        .map_err(|_| "open_checkpoint_folder task failed".to_string())?
+}
+
+#[tauri::command]
+async fn delete_checkpoint(
+    state: State<'_, Arc<AppRuntime>>,
+    file: CheckpointFile,
+) -> Result<(), String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.delete_checkpoint(&file))
+        .await
+        .map_err(|_| "delete_checkpoint task failed".to_string())?
+}
+
+#[tauri::command]
+async fn remove_job_history(
+    state: State<'_, Arc<AppRuntime>>,
+    entries: Vec<runtime::HistoryEntry>,
+    files: Vec<CheckpointFile>,
+) -> Result<usize, String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.remove_job_history(&entries, &files))
+        .await
+        .map_err(|_| "remove_job_history task failed".to_string())?
+}
+
+#[tauri::command]
+async fn open_job_output(
+    state: State<'_, Arc<AppRuntime>>,
+    job_id: String,
+    index: usize,
+    folder: bool,
+) -> Result<(), String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.open_job_output(&job_id, index, folder))
+        .await
+        .map_err(|_| "open_job_output task failed".to_string())?
+}
+
+#[tauri::command]
+async fn set_checkpoint_retention(
+    state: State<'_, Arc<AppRuntime>>,
+    days: u32,
+) -> Result<(), String> {
+    let runtime = state.inner().clone();
+    tokio::task::spawn_blocking(move || runtime.set_checkpoint_retention(days))
+        .await
+        .map_err(|_| "set_checkpoint_retention task failed".to_string())?
+}
+
+#[tauri::command]
 async fn resume_job(
     app: AppHandle,
     state: State<'_, Arc<AppRuntime>>,
@@ -573,6 +671,15 @@ fn run_with_gate(failure: Option<portable::Error>) {
         detect_hardware_tier,
         run_preview_sample,
         submit_job,
+        job_storage,
+        start_checkpoint_playback,
+        read_checkpoint_playback,
+        stop_checkpoint_playback,
+        open_checkpoint_folder,
+        delete_checkpoint,
+        remove_job_history,
+        open_job_output,
+        set_checkpoint_retention,
         resume_job,
         list_recoverable_private_sessions,
         resume_private_recovery_session,
@@ -622,7 +729,7 @@ mod tests {
     ) {
         let _ = get_ffmpeg_status(make_state()).await;
         let _ = install_ffmpeg(app.clone(), make_state()).await;
-        let _ = probe_media(make_state(), PathBuf::new()).await;
+        let _ = probe_media(make_state(), PathBuf::new(), None).await;
         let _ = extract_preview_frame(make_state(), PathBuf::new(), 0).await;
         let _ = list_engines(make_state()).await;
         let _ = install_engine(app.clone(), make_state(), String::new(), false).await;

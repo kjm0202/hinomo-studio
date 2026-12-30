@@ -284,9 +284,11 @@ function AppView({ startup }: { startup: PortableStartup }) {
     }
   }, [appendActivity, isInstallingFfmpeg, language]);
 
+  const jobRequest = useRef(0);
   const refreshJobs = useCallback(async () => {
+    const request = ++jobRequest.current;
     const items = await listJobs();
-    setJobs(items);
+    if (request === jobRequest.current) setJobs(items);
   }, []);
 
   const refreshProfiles = useCallback(async () => {

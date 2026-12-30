@@ -61,8 +61,8 @@ cargo test --workspace --locked -- --exact --show-output @skip
 
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
-| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L726) | 통합 | 1 | `m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread` |
-| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L897) | 계약 | 1 | `pending_and_failed_startup_reject_runtime_commands` |
+| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L833) | 통합 | 1 | `m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread` |
+| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L1004) | 계약 | 1 | `pending_and_failed_startup_reject_runtime_commands` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L321) | 단위 | 1 | `completion_and_cancellation_commit_once` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L390) | 단위 | 1 | `list_active_restores_running_and_cancelling_snapshots` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L364) | 단위 | 1 | `preview_reserves_all_engines_and_gpu` |
