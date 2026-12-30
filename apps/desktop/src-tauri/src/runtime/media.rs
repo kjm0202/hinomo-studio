@@ -91,13 +91,25 @@ impl AppRuntime {
     }
 
     pub async fn probe_media(&self, path: PathBuf) -> Result<ProbeMediaResponse, String> {
+        self.probe_with_frame(path, false).await
+    }
+
+    pub(crate) async fn probe_with_frame(
+        &self,
+        path: PathBuf,
+        from_start: bool,
+    ) -> Result<ProbeMediaResponse, String> {
         let work = self.begin_protected_work()?;
         let tools = self.current_media_tools();
         tokio::task::spawn_blocking(move || {
             let _work = work;
             let media_info = tools.probe(&path).map_err(|error| error.to_string())?;
             let duration_ms = (media_info.duration_seconds * 1000.0).floor() as u64;
-            let preview_timestamp_ms = (duration_ms / 2).min(1000);
+            let preview_timestamp_ms = if from_start {
+                0
+            } else {
+                (duration_ms / 2).min(1000)
+            };
             let png = tools
                 .extract_frame_png(&path, preview_timestamp_ms)
                 .map_err(|error| error.to_string())?;

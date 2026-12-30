@@ -67,8 +67,11 @@ async fn cancel_power_action(state: State<'_, Arc<AppRuntime>>) -> Result<bool, 
 async fn probe_media(
     state: State<'_, Arc<AppRuntime>>,
     path: PathBuf,
+    from_start: Option<bool>,
 ) -> Result<ProbeMediaResponse, String> {
-    state.probe_media(path).await
+    state
+        .probe_with_frame(path, from_start.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -435,6 +438,34 @@ async fn job_storage(state: State<'_, Arc<AppRuntime>>) -> Result<JobStorage, St
 }
 
 #[tauri::command]
+async fn start_checkpoint_playback(
+    state: State<'_, Arc<AppRuntime>>,
+    file: CheckpointFile,
+    start_ms: u64,
+) -> Result<String, String> {
+    state.inner().start_checkpoint_playback(file, start_ms)
+}
+
+#[tauri::command]
+async fn read_checkpoint_playback(
+    state: State<'_, Arc<AppRuntime>>,
+    session: String,
+) -> Result<tauri::ipc::Response, String> {
+    state
+        .read_checkpoint_playback(&session)
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+async fn stop_checkpoint_playback(
+    state: State<'_, Arc<AppRuntime>>,
+    session: String,
+) -> Result<(), String> {
+    state.stop_checkpoint_playback(&session)
+}
+
+#[tauri::command]
 async fn open_checkpoint_folder(
     state: State<'_, Arc<AppRuntime>>,
     file: CheckpointFile,
@@ -641,6 +672,9 @@ fn run_with_gate(failure: Option<portable::Error>) {
         run_preview_sample,
         submit_job,
         job_storage,
+        start_checkpoint_playback,
+        read_checkpoint_playback,
+        stop_checkpoint_playback,
         open_checkpoint_folder,
         delete_checkpoint,
         remove_job_history,
@@ -695,7 +729,7 @@ mod tests {
     ) {
         let _ = get_ffmpeg_status(make_state()).await;
         let _ = install_ffmpeg(app.clone(), make_state()).await;
-        let _ = probe_media(make_state(), PathBuf::new()).await;
+        let _ = probe_media(make_state(), PathBuf::new(), None).await;
         let _ = extract_preview_frame(make_state(), PathBuf::new(), 0).await;
         let _ = list_engines(make_state()).await;
         let _ = install_engine(app.clone(), make_state(), String::new(), false).await;
