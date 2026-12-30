@@ -140,6 +140,44 @@ fn state_name(state: JobState) -> &'static str {
     }
 }
 
+mod intermediates;
+pub use intermediates::{CheckpointFile, JobStorage};
+
+fn check_workspace_conflicts(
+    tx: &Transaction<'_>,
+    job_id: &str,
+    path: &Path,
+) -> Result<(), StoreError> {
+    let mut query = tx.prepare("SELECT workspace FROM jobs WHERE id<>?1 AND (state IN ('running','queued','failed','interrupted') OR cleanup_pending=1)")?;
+    let others = query.query_map([job_id], |row| row.get::<_, String>(0))?;
+    for other in others {
+        let other = PathBuf::from(other?);
+        let other = other.canonicalize().unwrap_or(other);
+        if workspace_roots_overlap(path, &other) {
+            return Err(StoreError::Invalid);
+        }
+    }
+    let mut query = tx.prepare("SELECT spec,outputs FROM jobs")?;
+    let jobs = query.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for job in jobs {
+        let (spec, outputs) = job?;
+        let job: Job = serde_json::from_str(&spec).map_err(|_| StoreError::Invalid)?;
+        let outputs: Vec<OutputArtifact> =
+            serde_json::from_str(&outputs).map_err(|_| StoreError::Invalid)?;
+        let protected_paths = [job.source_media.path(), job.output_directory.as_path()]
+            .into_iter()
+            .chain(outputs.iter().map(|output| output.path.as_path()));
+        for protected in protected_paths {
+            if workspace_roots_overlap(path, &normalize_job_path(protected)?) {
+                return Err(StoreError::Invalid);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cleanup_workspace(
     tx: &Transaction<'_>,
     job_id: &str,
@@ -166,33 +204,7 @@ fn cleanup_workspace(
             if path.parent() != Some(work_root) {
                 return Err(StoreError::Invalid);
             }
-            let mut query = tx.prepare("SELECT workspace FROM jobs WHERE id<>?1 AND (state IN ('running','queued','failed','interrupted') OR cleanup_pending=1)")?;
-            let others = query.query_map([job_id], |row| row.get::<_, String>(0))?;
-            for other in others {
-                let other = PathBuf::from(other?);
-                let other = other.canonicalize().unwrap_or(other);
-                if workspace_roots_overlap(&path, &other) {
-                    return Err(StoreError::Invalid);
-                }
-            }
-            let mut query = tx.prepare("SELECT spec,outputs FROM jobs")?;
-            let jobs = query.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for job in jobs {
-                let (spec, outputs) = job?;
-                let job: Job = serde_json::from_str(&spec).map_err(|_| StoreError::Invalid)?;
-                let outputs: Vec<OutputArtifact> =
-                    serde_json::from_str(&outputs).map_err(|_| StoreError::Invalid)?;
-                let protected_paths = [job.source_media.path(), job.output_directory.as_path()]
-                    .into_iter()
-                    .chain(outputs.iter().map(|output| output.path.as_path()));
-                for protected in protected_paths {
-                    if workspace_roots_overlap(&path, &normalize_job_path(protected)?) {
-                        return Err(StoreError::Invalid);
-                    }
-                }
-            }
+            check_workspace_conflicts(tx, job_id, &path)?;
             fs::remove_dir_all(&path)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -210,8 +222,9 @@ impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let mut db = Connection::open(path)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, spec TEXT NOT NULL, plan TEXT NOT NULL DEFAULT '', source_fingerprint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL, state TEXT NOT NULL, outputs TEXT NOT NULL DEFAULT '[]', untranslated INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0, final_codec TEXT NOT NULL DEFAULT '', has_subtitle_pipeline INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, spec TEXT NOT NULL, plan TEXT NOT NULL DEFAULT '', source_fingerprint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL, state TEXT NOT NULL, outputs TEXT NOT NULL DEFAULT '[]', untranslated INTEGER NOT NULL DEFAULT 0, cleanup_pending INTEGER NOT NULL DEFAULT 0, final_codec TEXT NOT NULL DEFAULT '', has_subtitle_pipeline INTEGER NOT NULL DEFAULT 0, history_removed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS checkpoints (job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, stage_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(job_id,stage_id));
+            CREATE TABLE IF NOT EXISTS checkpoint_policy (id INTEGER PRIMARY KEY CHECK(id=1), days INTEGER NOT NULL CHECK(days IN (0,7,30)));
             CREATE TABLE IF NOT EXISTS mask_presets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS term_dictionaries (name TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS translation_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, is_local INTEGER NOT NULL DEFAULT 0, credential_id TEXT);")?;
@@ -269,6 +282,17 @@ impl SqliteStore {
         if !has_subtitle_pipeline_col {
             db.execute(
                 "ALTER TABLE jobs ADD COLUMN has_subtitle_pipeline INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        let has_history_flag: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='history_removed')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_history_flag {
+            db.execute(
+                "ALTER TABLE jobs ADD COLUMN history_removed INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -487,6 +511,7 @@ impl SqliteStore {
         ).optional()?;
         if let Some(workspace) = workspace {
             cleanup_workspace(&tx, job_id, Path::new(&workspace), work_root)?;
+            intermediates::discard_unused_records(&tx)?;
         }
         tx.commit()?;
         Ok(())
@@ -497,15 +522,17 @@ impl SqliteStore {
             .db
             .lock()
             .map_err(|_| StoreError::Invalid)?
-            .query_row("SELECT state FROM jobs WHERE id=?1", [job_id], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT state FROM jobs WHERE id=?1 AND history_removed=0",
+                [job_id],
+                |row| row.get(0),
+            )
             .optional()?)
     }
 
     pub fn job_count(&self) -> Result<usize, StoreError> {
         Ok(self.db.lock().map_err(|_| StoreError::Invalid)?.query_row(
-            "SELECT COUNT(*) FROM jobs",
+            "SELECT COUNT(*) FROM jobs WHERE history_removed=0",
             [],
             |row| row.get(0),
         )?)
@@ -518,7 +545,7 @@ impl SqliteStore {
         let db = self.db.lock().map_err(|_| StoreError::Invalid)?;
         let row: Option<(String, String, String, String, String, bool)> = db
             .query_row(
-                "SELECT spec,plan,source_fingerprint,workspace,state,has_subtitle_pipeline FROM jobs WHERE id=?1",
+                "SELECT spec,plan,source_fingerprint,workspace,state,has_subtitle_pipeline FROM jobs WHERE id=?1 AND history_removed=0",
                 [job_id],
                 |row| {
                     Ok((
@@ -561,7 +588,7 @@ impl SqliteStore {
     pub fn list_jobs(&self) -> Result<Vec<StoredJobSummary>, StoreError> {
         let db = self.db.lock().map_err(|_| StoreError::Invalid)?;
         let mut query = db.prepare(
-            "SELECT id,spec,plan,source_fingerprint,workspace,state,outputs,untranslated,final_codec,has_subtitle_pipeline FROM jobs ORDER BY rowid DESC",
+            "SELECT id,spec,plan,source_fingerprint,workspace,state,outputs,untranslated,final_codec,has_subtitle_pipeline FROM jobs WHERE history_removed=0 ORDER BY rowid DESC",
         )?;
         let rows = query.query_map([], |row| {
             Ok((
@@ -952,6 +979,7 @@ impl SqliteStore {
                 }
             }
         }
+        intermediates::discard_unused_records(&tx)?;
         tx.commit()?;
         Ok(report)
     }
