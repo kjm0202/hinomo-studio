@@ -134,6 +134,7 @@ impl Scheduler {
         fs2::FileExt::try_lock_exclusive(&lock)?;
         private.cleanup_orphans()?;
         let recovery = sqlite.reconcile_workspaces(&work_root)?;
+        sqlite.expire_checkpoints(&work_root)?;
         let catalog = EngineCatalog::builtin().map_err(|_| SchedulerError::InvalidJob)?;
         Ok(Self {
             inner: Arc::new(SchedulerInner {
