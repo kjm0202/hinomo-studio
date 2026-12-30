@@ -1,4 +1,6 @@
-import { stageNames } from "../../lib/language";
+import { stageNames, useTranslation } from "../../lib/language";
+import { isTerminalJobState } from "../../lib/jobState";
+import { openJobOutput } from "../../lib/tauriBridge";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
 import { Divider } from "@astryxdesign/core/Divider";
@@ -9,13 +11,32 @@ import { List, ListItem } from "@astryxdesign/core/List";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
-import { ArrowPathIcon, DocumentTextIcon, FilmIcon, PlayIcon, StopIcon } from "@heroicons/react/24/outline";
+import { useToast } from "@astryxdesign/core/Toast";
+import { ArrowPathIcon, DocumentTextIcon, FilmIcon, PlayIcon, StopIcon, TrashIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import { styles, type WorkbenchPageProps } from "./types";
 import { jobBadgeVariant } from "./selectors";
+import { useJobStorage } from "./JobStorage";
 
 import type { WorkbenchDraft } from "./useWorkbenchDraft";
 import type { WorkbenchJobs } from "./useWorkbenchJobs";
 import type { ResizableRegion } from "@astryxdesign/core/Resizable";
+
+function OutputActions({ jobId, index }: { jobId: string; index: number }) {
+  const t = useTranslation();
+  const toast = useToast();
+  const open = (folder: boolean) => {
+    void openJobOutput(jobId, index, folder).catch(() => toast({
+      body: t(folder ? "outputFolderError" : "outputFileError"),
+      uniqueID: "output-open-error", type: "error",
+    }));
+  };
+  return (
+    <HStack gap={1} vAlign="center" hAlign="end" style={{ marginInlineStart: "auto", flexShrink: 0 }}>
+      <Button size="sm" label={t("openOutputFile")} onClick={() => open(false)} />
+      <Button size="sm" label={t("openOutputFolder")} variant="ghost" onClick={() => open(true)} />
+    </HStack>
+  );
+}
 
 export function JobQueue({
   jobs, activityLog, onRefreshJobs, queue, t, bottomPanel,
@@ -29,8 +50,9 @@ export function JobQueue({
 }) {
   const {
     resumingJobId, activeDrawerTab, setActiveDrawerTab, hasRunningJob, completedOutputs,
-    handleResumeJob, handleCancelJob,
+    handleResumeJob, handleCancelJob, handleHistoryRemoved, isSubmittingJob,
   } = queue;
+  const storage = useJobStorage(jobs, onRefreshJobs, isSubmittingJob || resumingJobId !== null, handleHistoryRemoved);
   if (bottomPanel.isCollapsed) return null;
 
   return (
@@ -39,32 +61,41 @@ export function JobQueue({
       height={bottomPanel.size}
       style={styles.drawerPanel}
     >
+      {storage.dialogs}
       <HStack
         hAlign="between"
         vAlign="center"
+        wrap="wrap"
         style={styles.tabListPadding}
       >
         <TabList
           value={activeDrawerTab}
-          onChange={setActiveDrawerTab}
+          onChange={tab => {
+            setActiveDrawerTab(tab);
+            if (tab === "storage") void storage.reload();
+          }}
           size="sm"
           hasDivider={false}
         >
           <Tab label={t("queue")} value="queue" />
+          <Tab label={t("intermediates") + (storage.count ? " (" + storage.count + ")" : "")} value="storage" />
           <Tab label={t("outputs")} value="outputs" />
           <Tab label={t("activity")} value="activity" />
         </TabList>
-        <Button
-          label={t("refresh")}
-          size="sm"
-          variant="ghost"
-          isIconOnly
-          icon={<Icon icon={ArrowPathIcon} size="xsm" />}
-          onClick={() => void onRefreshJobs()}
-        />
+        <HStack gap={1} vAlign="center">
+          {activeDrawerTab === "queue" && (
+            <Button label={t("clearHistory")} tooltip={t("clearHistory")} size="sm" variant="ghost"
+              isIconOnly icon={<Icon icon={TrashIcon} size="sm" />}
+              isDisabled={!storage.hasHistory || storage.locked} onClick={storage.clearHistory} />
+          )}
+          <Button label={t("refresh")} tooltip={t("refresh")} size="sm" variant="ghost"
+            isIconOnly icon={<Icon icon={ArrowPathIcon} size="xsm" />}
+            isDisabled={storage.saving} onClick={() => void storage.refresh()} />
+        </HStack>
       </HStack>
 
       <StackItem size="fill" style={styles.drawerContent}>
+        {activeDrawerTab === "storage" && storage.panel}
         {activeDrawerTab === "queue" &&
           (jobs.length === 0 ? (
             <EmptyState
@@ -74,6 +105,8 @@ export function JobQueue({
           ) : (
             <VStack gap={3}>
               {jobs.map((job) => {
+                const filename = !job.private_mode && job.source_media
+                  ? job.source_media.split(/[\\/]/).pop() : undefined;
                 const pct =
                   job.total > 0
                     ? Math.round(
@@ -81,19 +114,26 @@ export function JobQueue({
                       )
                     : 0;
                 return (
-                  <VStack key={job.id} gap={1}>
+                  <VStack key={job.id} gap={1} style={{ overflowWrap: "anywhere" }}>
+                    <HStack hAlign="between" vAlign="center" gap={2}>
+                      <StackItem size="fill" style={{ minWidth: 0 }}>
+                        <Text weight="semibold">{filename || job.id}</Text>
+                      </StackItem>
+                      {isTerminalJobState(job.state) && (
+                        <Button label={[t("forgetHistory"), filename, job.id.slice(0, 12)].filter(Boolean).join(" · ")}
+                          tooltip={t(storage.skipsPrompt(job) ? "removeWithoutPrompt" : "forgetHistory")}
+                          size="sm" variant="ghost" isIconOnly icon={<Icon icon={XMarkIcon} size="sm" />}
+                          isDisabled={storage.locked} onClick={event => storage.removeHistory(job, event.shiftKey)} />
+                      )}
+                    </HStack>
                     <HStack
                       hAlign="between"
                       vAlign="center"
+                      wrap="wrap"
                       gap={2}
                     >
-                      <HStack gap={2} vAlign="center">
-                        <Text
-                          type="body"
-                          weight="semibold"
-                        >
-                          {job.id}
-                        </Text>
+                      <HStack gap={2} vAlign="center" wrap="wrap">
+                        {filename && <Text type="body" color="secondary">{job.id}</Text>}
                         <Badge
                           label={job.state}
                           variant={jobBadgeVariant(
@@ -114,7 +154,7 @@ export function JobQueue({
                         )}
                         {job.stage_order.length > 0 && (
                           <Badge
-                            label={`${job.completed_stages.length}/${job.stage_order.length} Stages`}
+                            label={t("pipeline") + " · " + job.completed_stages.length + "/" + job.stage_order.length}
                             variant={
                               job.completed_stages
                                 .length ===
@@ -128,7 +168,7 @@ export function JobQueue({
                       <HStack gap={2} vAlign="center">
                         {job.resumable && (
                           <Button
-                            label={t("resumeSkipCompleted")}
+                            label={t(job.completed_stages.length ? "resumeSkipCompleted" : "restoreBeginning")}
                             size="sm"
                             variant="primary"
                             icon={
@@ -141,7 +181,7 @@ export function JobQueue({
                               resumingJobId === job.id
                             }
                             isDisabled={
-                              hasRunningJob ||
+                              storage.locked || hasRunningJob ||
                               resumingJobId !== null
                             }
                             onClick={() =>
@@ -172,29 +212,22 @@ export function JobQueue({
                         type="supporting"
                         color="secondary"
                       >
-                        Stages:{" "}
-                        {job.stage_order
-                          .map(stage => t(stageNames[stage]))
-                          .join(" -> ")}
-                        {job.completed_stages.length > 0
-                          ? ` · Checkpoints: ${job.completed_stages
-                              .map(stage => t(stageNames[stage]))
-                              .join(", ")}`
-                          : ""}
+                        {job.stage_order.map(stage => t(stageNames[stage])).join(" → ")}
                       </Text>
                     )}
                     <Text
                       type="supporting"
                       color="secondary"
                     >
-                      Phase: {job.phase}
+                      {t("status")} · {job.phase}
                       {job.message
                         ? ` — ${job.message}`
                         : ""}
                       {job.failure
-                        ? ` — Error: ${job.failure}`
+                        ? ` — ${job.failure}`
                         : ""}
                     </Text>
+                    {storage.renderJob(job)}
                     {job.state === "running" && (
                       <ProgressBar
                         label={`Progress for ${job.id}`}
@@ -204,12 +237,8 @@ export function JobQueue({
                         isLabelHidden
                       />
                     )}
-                    {job.outputs.map((artifact) => (
-                      <HStack
-                        key={artifact.path}
-                        gap={2}
-                        vAlign="center"
-                      >
+                    {job.outputs.map((artifact, index) => (
+                      <HStack key={artifact.path} gap={2} vAlign="center" wrap="wrap">
                         <Badge
                           label={
                             artifact.kind === "video"
@@ -222,12 +251,10 @@ export function JobQueue({
                               : "teal"
                           }
                         />
-                        <Text
-                          type="supporting"
-                          color="secondary"
-                        >
-                          {artifact.path}
-                        </Text>
+                        <StackItem size="fill" style={{ minWidth: 0, flexBasis: "12rem" }}>
+                          <Text type="supporting" color="secondary">{artifact.path}</Text>
+                        </StackItem>
+                        {job.state === "completed" && <OutputActions jobId={job.id} index={index} />}
                       </HStack>
                     ))}
                     <Divider />
@@ -249,8 +276,8 @@ export function JobQueue({
               {completedOutputs.map((entry) => (
                 <ListItem
                   key={`${entry.jobId}-${entry.artifact.path}`}
-                  label={entry.artifact.path}
-                  description={`Job ${entry.jobId} · ${entry.artifact.kind === "video" ? t("videoArtifact") : t("subtitleArtifact")}`}
+                  label={entry.artifact.path.split(/[\\/]/).pop() || entry.artifact.path}
+                  description={`${entry.artifact.kind === "video" ? t("videoArtifact") : t("subtitleArtifact")} · ${entry.jobId} · ${entry.artifact.path}`}
                   startContent={
                     <Icon
                       icon={
@@ -262,9 +289,10 @@ export function JobQueue({
                     />
                   }
                   endContent={
-                    entry.privateMode ? (
-                      <Badge label={t("private")} variant="purple" />
-                    ) : undefined
+                    <HStack gap={2} vAlign="center" wrap="wrap">
+                      {entry.privateMode && <Badge label={t("private")} variant="purple" />}
+                      {entry.completed && <OutputActions jobId={entry.jobId} index={entry.index} />}
+                    </HStack>
                   }
                 />
               ))}

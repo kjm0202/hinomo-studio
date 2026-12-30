@@ -5,7 +5,7 @@ import { useTranslation } from "../lib/language";
 const sections = [
   { title: "quickStart", topics: ["startInstall", "startPreview", "startRun"] },
   { title: "engineGuide", topics: ["guideWatermark", "guideMosaic", "guideUpscale", "guideSpeech"] },
-  { title: "safetyGuide", topics: ["guidePrivate", "privacy", "guideRecovery", "guideQueue"] },
+  { title: "safetyGuide", topics: ["guidePrivate", "privacy", "guideRecovery", "guideStorage", "guideHistory", "guideQueue"] },
   { title: "faq", topics: ["guideFfmpeg", "guideMemory", "guideDry"] },
 ] as const;
 

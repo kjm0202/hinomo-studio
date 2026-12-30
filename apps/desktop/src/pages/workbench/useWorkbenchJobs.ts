@@ -32,9 +32,11 @@ export function useWorkbenchJobs({
   const completedOutputs = useMemo(
     () =>
       jobs.flatMap((job) =>
-        job.outputs.map((artifact) => ({
+        job.outputs.map((artifact, index) => ({
           jobId: job.id,
           privateMode: job.private_mode,
+          completed: job.state === "completed",
+          index,
           artifact,
         }))
       ),
@@ -68,6 +70,21 @@ export function useWorkbenchJobs({
 
   const trackSubmittedJobs = (ids: string[], failed: boolean) => {
     setPendingQueue(prev => trackQueue(prev, [...jobs.filter(job => !isTerminalJobState(job.state)).map(job => job.id), ...ids], failed));
+  };
+
+  const handleHistoryRemoved = (removed: JobSummary[]) => {
+    // A batch can still be running while the user clears its finished jobs.
+    // Preserve any failures for the "only if all succeeded" power setting.
+    setPendingQueue(prev => {
+      if (!prev) return null;
+      const finished = removed.filter(job => prev.ids.includes(job.id));
+      if (!finished.length) return prev;
+      const cleared = new Set(finished.map(job => job.id));
+      return {
+        ids: prev.ids.filter(id => !cleared.has(id)),
+        failed: prev.failed || finished.some(job => job.state !== "completed"),
+      };
+    });
   };
 
   const registerResumedJob = (job: JobSummary) => {
@@ -117,7 +134,7 @@ export function useWorkbenchJobs({
     registerResumedJob,
     drawer: {
       resumingJobId, activeDrawerTab, setActiveDrawerTab, hasRunningJob, completedOutputs,
-      handleResumeJob, handleCancelJob,
+      handleResumeJob, handleCancelJob, handleHistoryRemoved, isSubmittingJob,
     },
     submission: {
       isSubmittingJob, setIsSubmittingJob, setActiveDrawerTab, hasRunningJob, trackSubmittedJobs,
