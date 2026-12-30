@@ -237,6 +237,7 @@ export interface EngineCatalogItem {
   resource_kind: ResourceKind;
   min_vram_mb: number;
   preflight_vram_mb?: number;
+  seedvr2_offload?: { min_free_mb: number; max_output_pixels: number } | null;
   entrypoint: string | null;
   installable: boolean;
   installed: boolean;

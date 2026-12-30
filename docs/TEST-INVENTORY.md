@@ -1,18 +1,18 @@
 # Hinomo Studio 테스트 인벤토리
 
-Windows Rust 테스트는 345건이다. 기본 `cargo test --workspace --locked`는 341건을 선택하고 4건을 무시한다. 하드웨어가 없는 환경에서는 아래 CI 필터를 사용한다.
+Windows Rust 테스트는 352건이다. 기본 `cargo test --workspace --locked`는 348건을 선택하고 4건을 무시한다. 하드웨어가 없는 환경에서는 아래 CI 필터를 사용한다.
 
 | 대상 | GPU 없는 CI 필수 | NVENC·AMF 공통 | AMF 전용 | 명시적 실행 필요 | 합계 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `crates/core` | 26 | 0 | 0 | 0 | 26 |
+| `crates/core` | 27 | 0 | 0 | 0 | 27 |
 | `crates/media` | 17 | 3 | 1 | 0 | 21 |
-| `crates/runtime` | 219 | 8 | 0 | 2 | 229 |
+| `crates/runtime` | 225 | 8 | 0 | 2 | 235 |
 | `apps/desktop/src-tauri` | 56 | 11 | 0 | 2 | 69 |
-| 합계 | 318 | 22 | 1 | 4 | 345 |
+| 합계 | 325 | 22 | 1 | 4 | 352 |
 
 ## CI 실행 계약
 
-1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 53건, Python SDK 46건, mock 독립 실행 8개 시나리오, 라이선스 목록, GPU 보고서 형식과 합성 자료 생성을 검사한다. Python 테스트 중 2건은 PyTorch, 1건은 ROCm과 로컬 ProPainterX 소스·가중치가 있어야 실행된다.
+1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 54건, Python SDK 46건, mock 독립 실행 8개 시나리오, 라이선스 목록, GPU 보고서 형식과 합성 자료 생성을 검사한다. Python 테스트 중 2건은 PyTorch, 1건은 ROCm과 로컬 ProPainterX 소스·가중치가 있어야 실행된다.
 2. [GPU 검증 스크립트](../scripts/run-gpu-verification.ps1)의 `-ListNvencTests`와 `-ListAmfTests`가 반환하는 전체 이름의 합집합을 `--exact --skip`으로 제외한다. `#[ignore]` 4건은 필터에 넣지 않고 실제 무시된 이름을 확인한다.
 3. `workflow_dispatch`에서 `run_gpu_e2e=true`와 러너에 맞는 `gpu_backend`를 선택한다. `cuda`는 `-RunNvencSuite`와 `-RunRealLama`, `rocm`은 `-RunAmfSuite`와 `-RunRealLamaRocm`을 실행한다. [GPU 검증 절차](GPU-VERIFICATION.md)에 따라 인코딩과 추론 결과를 따로 기록한다.
 
@@ -163,33 +163,34 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [privateRecovery.test.ts](../apps/desktop/src/lib/__tests__/privateRecovery.test.ts#L15) | 단위 | 1 | `Recovery details expose only progress, size and model` |
 | [privateRecovery.test.ts](../apps/desktop/src/lib/__tests__/privateRecovery.test.ts#L22) | 계약 | 1 | `Browser recovery has no sessions and does not echo the output folder` |
 | [privateRecovery.test.ts](../apps/desktop/src/lib/__tests__/privateRecovery.test.ts#L30) | 계약 | 1 | `Recovery IPC never sends a hidden destination when sameAsSource is enabled` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L39) | 단위 | 1 | `Timecode round trip, bounds and invalid input` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L93) | 단위 | 1 | `Same-as-source handles drive roots and nested paths` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L100) | 단위 | 1 | `Hardware matrix uses total VRAM, RAM, goal and detection` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L179) | 단위 | 1 | `interrupted is inactive and standalone resume starts queue tracking` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L187) | 단위 | 1 | `unknown duration and out-of-bounds clips cannot silently truncate` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L294) | 단위 | 1 | `Optional SDK counts stay separate, including when registered` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L304) | 단위 | 1 | `Changing source ownership preserves the independently chosen model folder` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L28) | 계약 | 1 | `All languages cover every message` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L155) | 계약 | 1 | `private recovery policy names both actions in every locale` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L163) | 계약 | 1 | `private approval is limited to one selected file` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L170) | 계약 | 1 | `approval is bound to the normalized profile origin` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L194) | 계약 | 1 | `auto and florence2 require a target or prompt without a manual mask` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L205) | 계약 | 1 | `OCR rejects empty targets and omits stale visual prompts` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L216) | 계약 | 1 | `ProPainterX applies hardware recommendations including crop padding` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L314) | 계약 | 1 | `Engine setup and update notices distinguish optional and unverified features` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L325) | 계약 | 1 | `Private mode is synchronized by the app even when engine settings are unmounted` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L336) | 계약 | 1 | `Install dialog and cards show the effective source and lock environment overrides` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L53) | 통합 | 1 | `Preferences survive reload and reject corrupt storage` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L53) | 단위 | 1 | `Timecode round trip, bounds and invalid input` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L107) | 단위 | 1 | `Same-as-source handles drive roots and nested paths` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L114) | 단위 | 1 | `Hardware matrix uses total VRAM, RAM, goal and detection` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L193) | 단위 | 1 | `interrupted is inactive and standalone resume starts queue tracking` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L201) | 단위 | 1 | `unknown duration and out-of-bounds clips cannot silently truncate` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L308) | 단위 | 1 | `Optional SDK counts stay separate, including when registered` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L318) | 단위 | 1 | `Changing source ownership preserves the independently chosen model folder` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L42) | 계약 | 1 | `All languages cover every message` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L169) | 계약 | 1 | `private recovery policy names both actions in every locale` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L177) | 계약 | 1 | `private approval is limited to one selected file` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L184) | 계약 | 1 | `approval is bound to the normalized profile origin` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L208) | 계약 | 1 | `auto and florence2 require a target or prompt without a manual mask` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L219) | 계약 | 1 | `OCR rejects empty targets and omits stale visual prompts` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L230) | 계약 | 1 | `ProPainterX applies hardware recommendations including crop padding` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L328) | 계약 | 1 | `Engine setup and update notices distinguish optional and unverified features` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L339) | 계약 | 1 | `Private mode is synchronized by the app even when engine settings are unmounted` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L350) | 계약 | 1 | `Install dialog and cards show the effective source and lock environment overrides` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L67) | 통합 | 1 | `Preferences survive reload and reject corrupt storage` |
 | [upscaleOutput.test.ts](../apps/desktop/src/lib/__tests__/upscaleOutput.test.ts#L8) | 단위 | 1 | `multipliers keep per-file sizing and expose the native AI pass` |
 | [upscaleOutput.test.ts](../apps/desktop/src/lib/__tests__/upscaleOutput.test.ts#L24) | 단위 | 1 | `custom dimensions select the smallest model covering both axes` |
 | [upscaleOutput.test.ts](../apps/desktop/src/lib/__tests__/upscaleOutput.test.ts#L40) | 단위 | 1 | `editing either dimension preserves the source aspect ratio until unlocked` |
 | [upscaleOutput.test.ts](../apps/desktop/src/lib/__tests__/upscaleOutput.test.ts#L47) | 단위 | 1 | `invalid, incomplete and oversized custom resolutions surface a validation error` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L227) | 통합 | 1 | `private output edits and picker results never reach saved preferences` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L261) | 통합 | 1 | `queue power requires a live subscription and displays a cancellable reservation without a tick` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L283) | 통합 | 1 | `a late power response cannot revive an already cancelled countdown` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L352) | 통합 | 1 | `SeedVR2 installation stays locked until the saved paths reach the catalog` |
-| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L383) | 통합 | 1 | `A failed catalog refresh keeps installation blocked until a successful retry` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L241) | 통합 | 1 | `private output edits and picker results never reach saved preferences` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L275) | 통합 | 1 | `queue power requires a live subscription and displays a cancellable reservation without a tick` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L297) | 통합 | 1 | `a late power response cannot revive an already cancelled countdown` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L366) | 통합 | 1 | `SeedVR2 installation stays locked until the saved paths reach the catalog` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L397) | 통합 | 1 | `A failed catalog refresh keeps installation blocked until a successful retry` |
+| [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L28) | 단위 | 1 | `SeedVR2 uses the offload floor only for eligible output dimensions and settings` |
 
 ### `apps/desktop/tests/`
 
@@ -205,16 +206,17 @@ cargo test --workspace --locked -- --exact --show-output @skip
 
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
-| [domain.rs](../crates/core/src/domain.rs#L696) | 단위 | 1 | `default_stage_order_and_user_reordering` |
-| [domain.rs](../crates/core/src/domain.rs#L728) | 단위 | 1 | `hardware_tier_uses_available_memory` |
-| [domain.rs](../crates/core/src/domain.rs#L742) | 단위 | 1 | `oom_retries_once_and_preserves_seedvr2_batch_constraint` |
-| [domain.rs](../crates/core/src/domain.rs#L771) | 단위 | 1 | `oom_cannot_retry_without_a_real_reduction` |
-| [domain.rs](../crates/core/src/domain.rs#L790) | 단위 | 1 | `mask_regions_cannot_overflow` |
-| [domain.rs](../crates/core/src/domain.rs#L811) | 단위 | 1 | `hardware_tier_recommended_params_cover_v1_engines` |
-| [domain.rs](../crates/core/src/domain.rs#L915) | 단위 | 1 | `diffusion_oom_backoff_policies_reduce_and_stop_at_floor` |
-| [domain.rs](../crates/core/src/domain.rs#L995) | 단위 | 1 | `tspan_oom_backoff_halves_tile_size_with_minimum_floor` |
-| [domain.rs](../crates/core/src/domain.rs#L713) | 계약 | 1 | `clip_and_preview_ranges_are_validated_even_when_deserialized` |
-| [domain.rs](../crates/core/src/domain.rs#L797) | 계약 | 1 | `checkpoint_modes_round_trip` |
+| [domain.rs](../crates/core/src/domain.rs#L733) | 단위 | 1 | `default_stage_order_and_user_reordering` |
+| [domain.rs](../crates/core/src/domain.rs#L765) | 단위 | 1 | `hardware_tier_uses_available_memory` |
+| [domain.rs](../crates/core/src/domain.rs#L779) | 단위 | 1 | `oom_retries_once_and_preserves_seedvr2_batch_constraint` |
+| [domain.rs](../crates/core/src/domain.rs#L808) | 단위 | 1 | `oom_cannot_retry_without_a_real_reduction` |
+| [domain.rs](../crates/core/src/domain.rs#L827) | 단위 | 1 | `mask_regions_cannot_overflow` |
+| [domain.rs](../crates/core/src/domain.rs#L848) | 단위 | 1 | `hardware_tier_recommended_params_cover_v1_engines` |
+| [domain.rs](../crates/core/src/domain.rs#L982) | 단위 | 1 | `diffusion_oom_backoff_policies_reduce_and_stop_at_floor` |
+| [domain.rs](../crates/core/src/domain.rs#L1062) | 단위 | 1 | `tspan_oom_backoff_halves_tile_size_with_minimum_floor` |
+| [domain.rs](../crates/core/src/domain.rs#L750) | 계약 | 1 | `clip_and_preview_ranges_are_validated_even_when_deserialized` |
+| [domain.rs](../crates/core/src/domain.rs#L834) | 계약 | 1 | `checkpoint_modes_round_trip` |
+| [domain.rs](../crates/core/src/domain.rs#L952) | 단위 | 1 | `seed7b_oom_swaps_before_reducing_tiles_and_stops_at_the_floor` |
 | [ipc.rs](../crates/core/src/ipc.rs#L211) | 계약 | 1 | `command_and_event_use_flat_v1_envelopes` |
 | [ipc.rs](../crates/core/src/ipc.rs#L226) | 계약 | 1 | `invalid_version_sequence_and_progress_are_rejected` |
 | [ipc.rs](../crates/core/src/ipc.rs#L240) | 계약 | 1 | `stale_attempt_and_duplicate_sequence_do_not_advance_filter` |
@@ -366,12 +368,16 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L173) | 단위 | 1 | `exhausted_volumes_block_subtitles_and_video` |
 | [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L179) | 단위 | 1 | `separate_volumes_require_full_floor_in_both_directions` |
 | [scheduler/disk.rs](../crates/runtime/src/scheduler/disk.rs#L195) | 단위 | 1 | `failed_space_probe_is_reused_only_on_the_same_volume` |
-| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1825) | 계약 | 1 | `private_progress_only_exposes_known_stage_labels` |
-| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1699) | 단위 | 1 | `catalog_margin_only_applies_to_matching_radeon_capacity` |
-| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1725) | 계약 | 1 | `radeon_catalog_preflight_checks_free_memory_and_preserves_strict_requests` |
-| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1774) | 단위 | 1 | `parse_hip_info_prefers_discrete_gpu_over_igpu` |
-| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1790) | 단위 | 1 | `parse_hip_info_falls_back_to_igpu_when_only_igpu_exists` |
-| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1807) | 단위 | 1 | `memory_samples_match_the_hip_card_and_preserve_zero_free` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L2001) | 계약 | 1 | `private_progress_only_exposes_known_stage_labels` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1801) | 단위 | 1 | `catalog_margin_only_applies_to_matching_radeon_capacity` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1838) | 계약 | 1 | `radeon_catalog_preflight_checks_free_memory_and_preserves_strict_requests` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1950) | 단위 | 1 | `parse_hip_info_prefers_discrete_gpu_over_igpu` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1966) | 단위 | 1 | `parse_hip_info_falls_back_to_igpu_when_only_igpu_exists` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1983) | 단위 | 1 | `memory_samples_match_the_hip_card_and_preserve_zero_free` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1858) | 단위 | 1 | `seed7b_uses_the_same_adapter_for_admission_and_block_swap` |
+| [supervisor.rs](../crates/runtime/src/supervisor.rs#L1899) | 단위 | 1 | `seed7b_keeps_safe_floors_for_unknown_media_and_reports_the_last_reading` |
+| [supervisor/seedvr2.rs](../crates/runtime/src/supervisor/seedvr2.rs#L99) | 단위 | 1 | `only_real_fp8_single_frame_gpu_requests_are_eligible` |
+| [supervisor/seedvr2.rs](../crates/runtime/src/supervisor/seedvr2.rs#L118) | 단위 | 1 | `offload_never_undoes_tighter_settings_and_clamps_overlap` |
 | [radeon_windows.rs](../crates/runtime/src/supervisor/radeon_windows.rs#L147) | 단위 | 1 | `rx_names_select_specific_wheels_without_guessing_unknown_architectures` |
 | [radeon_windows.rs](../crates/runtime/src/supervisor/radeon_windows.rs#L173) | 실 GPU E2E | 1 | `real_dxgi_without_rocm_tools` |
 | [translate.rs](../crates/runtime/src/translate.rs#L340) | 계약 | 1 | `major_m6_transport_rejects_insecure_remote_before_credentials` |
@@ -446,9 +452,11 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L635) | 통합 | 1 | `m3b_persistence_crud_for_term_dictionary_and_translation_profile` |
 | [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L762) | 통합 | 1 | `characterization_current_behavior_video_plus_subtitle_resume_preserves_checkpoint` |
 | [m3b_subtitle_translation_integration.rs](../crates/runtime/tests/m3b_subtitle_translation_integration.rs#L908) | 통합 | 1 | `m3b_minor3_minor4_unique_srt_filenames_and_source_lang_on_total_failure` |
-| [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L188) | 계약 | 1 | `oom_backoff_relaxes_all_three_diffusion_engines_and_blocks_floor_retry` |
-| [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L384) | 계약 | 1 | `vram_recovery_guards_enforce_catalog_minimums_for_diffusion_engines` |
-| [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L471) | 통합 | 1 | `diffusion_three_stage_chaining_checkpoint_resume_and_queue_stability` |
+| [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L199) | 계약 | 1 | `oom_backoff_relaxes_all_three_diffusion_engines_and_blocks_floor_retry` |
+| [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L566) | 계약 | 1 | `vram_recovery_guards_enforce_catalog_minimums_for_diffusion_engines` |
+| [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L653) | 통합 | 1 | `diffusion_three_stage_chaining_checkpoint_resume_and_queue_stability` |
+| [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L414) | 통합 | 1 | `seed7b_resume_reuses_checkpoint_and_backs_off_from_the_actual_swap_count` |
+| [m4_diffusion_integration.rs](../crates/runtime/tests/m4_diffusion_integration.rs#L496) | 통합 | 1 | `seed7b_preview_retries_with_small_tiles_and_cleans_up_at_the_floor` |
 | [mosaic_kukkiri_ltx_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_ltx_smoke.rs#L400) | 계약 | 1 | `catalog_defaults_match_kukkiri_ltx_engine` |
 | [mosaic_kukkiri_ltx_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_ltx_smoke.rs#L164) | 통합 | 1 | `invalid_payloads_are_rejected_with_invalid_input` |
 | [mosaic_kukkiri_ltx_smoke.rs](../crates/runtime/tests/mosaic_kukkiri_ltx_smoke.rs#L226) | 통합 | 1 | `dry_run_restore_executes_three_staged_passes_for_ffv1_and_mp4` |

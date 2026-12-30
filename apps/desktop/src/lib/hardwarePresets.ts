@@ -1,4 +1,21 @@
-import type { HardwareTierInfo, MosaicEngineId, MosaicSensitivity, SystemResourcesInfo, UpscaleEngineId, WatermarkEngineId } from "./types.ts";
+import type {
+  EngineCatalogItem, HardwareTierInfo, MediaInfo, MosaicEngineId, MosaicSensitivity,
+  SystemResourcesInfo, UpscaleEngineId, VideoStageInput, WatermarkEngineId,
+} from "./types.ts";
+
+// The scheduler probes the actual input again at launch, including checkpoints.
+export function seedOffloadMinimum(
+  limits: EngineCatalogItem["seedvr2_offload"],
+  media: Pick<MediaInfo, "width" | "height"> | null,
+  settings: Pick<Extract<VideoStageInput, { stage: "upscaling" }>, "precision" | "batch_size" | "dry_run_upscale"> &
+    { scale: number | null },
+) {
+  if (!limits || !media || media.width <= 0 || media.height <= 0 ||
+      settings.dry_run_upscale || settings.precision !== "fp8" || settings.batch_size !== 1 ||
+      (settings.scale !== 2 && settings.scale !== 4)) return undefined;
+  return media.width * media.height * settings.scale ** 2 <= limits.max_output_pixels
+    ? limits.min_free_mb : undefined;
+}
 
 export function painterPreset(info: Pick<HardwareTierInfo, "tier" | "recommended_params"> | null) {
   const preset = info?.recommended_params["watermark-propainterx"];

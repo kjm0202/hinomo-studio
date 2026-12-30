@@ -23,7 +23,21 @@ import { approvedFor, httpsOrigin } from "../remoteApproval.ts";
 import { clipTime } from "../timecode.ts";
 import { isTerminalJobState, trackQueue } from "../jobState.ts";
 import { detectionDefaults, detectionInput } from "../watermarkDetection.ts";
-import { painterPreset, recommendPreset } from "../hardwarePresets.ts";
+import { painterPreset, recommendPreset, seedOffloadMinimum } from "../hardwarePresets.ts";
+
+test("SeedVR2 uses the offload floor only for eligible output dimensions and settings", () => {
+  const limits = { min_free_mb: 11264, max_output_pixels: 2560 * 1440 };
+  const media = { width: 720, height: 1280 };
+  const real = { scale: 2, precision: "fp8", batch_size: 1, dry_run_upscale: false } as const;
+  assert.equal(seedOffloadMinimum(limits, media, real), 11264);
+  assert.equal(seedOffloadMinimum(undefined, media, real), undefined);
+  assert.equal(seedOffloadMinimum(limits, null, real), undefined);
+  assert.equal(seedOffloadMinimum(limits, { ...media, height: 0 }, real), undefined);
+  assert.equal(seedOffloadMinimum(limits, media, { ...real, scale: 4 }), undefined);
+  assert.equal(seedOffloadMinimum(limits, media, { ...real, batch_size: 5 }), undefined);
+  assert.equal(seedOffloadMinimum(limits, media, { ...real, precision: "fp16" }), undefined);
+  assert.equal(seedOffloadMinimum(limits, media, { ...real, dry_run_upscale: true }), undefined);
+});
 
 test("All languages cover every message", () => {
   for (const lang of ["en", "ko", "zh-CN"] as const) {

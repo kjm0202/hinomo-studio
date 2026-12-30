@@ -60,6 +60,10 @@ impl AppRuntime {
                     entry.min_vram_mb,
                     gpu.as_ref(),
                 ),
+                seedvr2_offload: hinomo_runtime::supervisor::seedvr2_offload_limits(
+                    &entry.id,
+                    gpu.as_ref(),
+                ),
                 entrypoint: entry.entrypoint.clone(),
                 installable,
                 installed: status.installed,

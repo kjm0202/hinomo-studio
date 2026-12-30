@@ -506,8 +506,10 @@ export function PipelineSettings({
                       <VStack gap={2}>
                         <Banner
                           status="info"
-                          title="SeedVR2 runtime & 16 GB VRAM note"
-                          description="Keep VAE decode tile <= 512 on 16 GB VRAM. Real inference requires the NumZ SeedVR2 runtime package and local model weights."
+                          title="SeedVR2"
+                          description={upscale.offloadMinimum != null
+                            ? t("seedOffload").replace("{mb}", String(upscale.offloadMinimum))
+                            : t(upscaleEngineId === "upscale-seedvr2-7b" ? "seed7bRuntime" : "seedRuntime")}
                         />
                         <Selector
                           label="Precision"

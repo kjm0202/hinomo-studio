@@ -1,6 +1,6 @@
 import { useTranslation } from "../../lib/language";
 import { clampTimecode, clipTime, parseTimecode, formatTimecode } from "../../lib/timecode";
-import { painterPreset, recommendPreset, type PresetGoal } from "../../lib/hardwarePresets";
+import { painterPreset, recommendPreset, seedOffloadMinimum, type PresetGoal } from "../../lib/hardwarePresets";
 import { readPreferences, outputDirectoryBinding, updatePreferences, saveMaskPreset, deleteMaskPreset } from "../../lib/preferences";
 import { approvedFor, httpsOrigin, type RemoteApproval } from "../../lib/remoteApproval";
 import { detectionDefaults, detectionInput } from "../../lib/watermarkDetection";
@@ -869,9 +869,16 @@ export function useWorkbenchDraft({
     crop_padding: cropPadding,
   };
 
+  // A mixed batch can require a different model pass for each input.
+  const offloadMinimum = output.error || batch.length > 1 ? undefined : seedOffloadMinimum(
+    enginesById.get(upscaleEngineId)?.seedvr2_offload, mediaInfo, {
+      scale: output.nativeScale, precision: seedPrecision, batch_size: seedBatchSize, dry_run_upscale: dryRunUpscale,
+    },
+  );
   const lowVram = resources?.detected && activeStageOrder.some(stage => {
     const engine = enginesById.get(selectedEngineIdForStage(stage));
-    const minimum = engine?.preflight_vram_mb ?? engine?.min_vram_mb ?? 0;
+    const minimum = (stage === "upscaling" ? offloadMinimum : undefined) ??
+      engine?.preflight_vram_mb ?? engine?.min_vram_mb ?? 0;
     return minimum > resources.available_vram_mb;
   });
 
@@ -891,6 +898,7 @@ export function useWorkbenchDraft({
       dryRunRestore, setDryRunRestore,
     },
     upscale: {
+      offloadMinimum,
       flash, setFlash, upscaleEngineId, setUpscaleEngineId, upscaleOutput, setUpscaleOutput, mediaInfo, tspanTileSize,
       setTspanTileSize, tspanTileOverlap, setTspanTileOverlap, tspanModelPath, setTspanModelPath,
       seedPrecision, setSeedPrecision, seedColorCorrection, setSeedColorCorrection, seedEncodeTile,

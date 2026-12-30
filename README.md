@@ -283,7 +283,17 @@ Speech adapters accept `auto`, `cuda`, `rocm` and `cpu`. The desktop app selects
 
 Hinomo prefers a discrete Radeon reported by `hipInfo`. When the system tool is missing or fails, it enumerates adapters with Windows DXGI. Recognized RX 6000, 7000 and 9000 models use architecture-specific ROCm packages. Unrecognized architectures use `device-all`. Windows and HIP can number GPUs differently, so the engine's own `hipInfo` can provide the launch index. An existing `HIP_VISIBLE_DEVICES` setting is preserved.
 
-The table lists nominal VRAM capacity. When Windows and HIP both report free memory for the same discrete GPU, Hinomo uses the lower value. When a Radeon reports a total at or up to 256 MiB below a matching whole-GiB minimum, the free-memory check allows up to 1/16 of that capacity for system reservations, capped at 1 GiB. For example, SeedVR2 7B needs at least 15,360 MiB free on a 16 GiB Radeon. Smaller capacity classes and explicitly higher memory requests receive no allowance. Actual memory use depends on resolution and batch size. If no free memory reading is available, GPU work waits for a valid reading within the preflight timeout.
+The table lists nominal VRAM capacity. When Windows and HIP both report free memory for the same discrete GPU, Hinomo uses the lower value. When a Radeon reports a total at or up to 256 MiB below a matching whole-GiB minimum, the free-memory check allows up to 1/16 of that capacity for system reservations, capped at 1 GiB. For a 16 GiB Radeon the usual SeedVR2 7B threshold is 15,360 MiB. Explicitly higher requests stay strict. If no free memory reading is available, GPU work waits for a valid reading within the preflight timeout.
+
+**SeedVR2 7B automatic offloading** applies to real FP8 jobs and previews on NVIDIA or AMD cards in the 12 GiB class or larger, with batch size 1 and up to 3,686,400 model output pixels per frame before the final resize. For example, a 1.5× job on 1280 × 720 uses the 2× model at 2560 × 1440. Hinomo checks the actual input to the stage, including a resumed checkpoint. Unknown dimensions and larger outputs keep the usual threshold.
+
+| Free VRAM below the usual threshold | Minimum blocks swapped to system RAM | Maximum VAE tile side |
+| --- | ---: | ---: |
+| 13,824 MiB or more | 24 | 512 px |
+| 12,288–13,823 MiB | 32 | 512 px |
+| 11,264–12,287 MiB | 32 | 256 px |
+
+These are launch budgets. Actual peaks vary by GPU and driver. Below 11,264 MiB the stage waits for memory and reports the last reading if it times out. Hinomo keeps more conservative manual settings. On an out-of-memory error it retries the current stage with batch size 1, progressively swapping up to 32 blocks before shrinking the VAE tiles to 256 pixels. Moving weights between RAM and VRAM can slow processing. The saved plan, output scale and completed stages stay intact.
 
 ### Additional engine setup
 

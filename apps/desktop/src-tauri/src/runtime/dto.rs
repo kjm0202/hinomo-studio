@@ -48,6 +48,7 @@ pub struct EngineCatalogItem {
     pub resource_kind: ResourceKind,
     pub min_vram_mb: u64,
     pub preflight_vram_mb: u64,
+    pub seedvr2_offload: Option<hinomo_runtime::supervisor::SeedVr2OffloadLimits>,
     pub entrypoint: Option<String>,
     pub installable: bool,
     pub installed: bool,
