@@ -1,18 +1,18 @@
 # Hinomo Studio 테스트 인벤토리
 
-Windows Rust 테스트는 342건이다. 기본 `cargo test --workspace --locked`는 338건을 선택하고 4건을 무시한다. 하드웨어가 없는 환경에서는 아래 CI 필터를 사용한다.
+Windows Rust 테스트는 345건이다. 기본 `cargo test --workspace --locked`는 341건을 선택하고 4건을 무시한다. 하드웨어가 없는 환경에서는 아래 CI 필터를 사용한다.
 
 | 대상 | GPU 없는 CI 필수 | NVENC·AMF 공통 | AMF 전용 | 명시적 실행 필요 | 합계 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `crates/core` | 26 | 0 | 0 | 0 | 26 |
 | `crates/media` | 17 | 3 | 1 | 0 | 21 |
-| `crates/runtime` | 217 | 8 | 0 | 2 | 227 |
-| `apps/desktop/src-tauri` | 55 | 11 | 0 | 2 | 68 |
-| 합계 | 315 | 22 | 1 | 4 | 342 |
+| `crates/runtime` | 219 | 8 | 0 | 2 | 229 |
+| `apps/desktop/src-tauri` | 56 | 11 | 0 | 2 | 69 |
+| 합계 | 318 | 22 | 1 | 4 | 345 |
 
 ## CI 실행 계약
 
-1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 49건, Python SDK 46건, mock 독립 실행 8개 시나리오, 라이선스 목록, GPU 보고서 형식과 합성 자료 생성을 검사한다. Python 테스트 중 2건은 PyTorch, 1건은 ROCm과 로컬 ProPainterX 소스·가중치가 있어야 실행된다.
+1. [verify-core](../.github/workflows/ci.yml)는 `windows-latest`에서 `HINOMO_STRICT_TESTS=1`로 실행한다. Rust 외에 [npm test](../apps/desktop/package.json) 53건, Python SDK 46건, mock 독립 실행 8개 시나리오, 라이선스 목록, GPU 보고서 형식과 합성 자료 생성을 검사한다. Python 테스트 중 2건은 PyTorch, 1건은 ROCm과 로컬 ProPainterX 소스·가중치가 있어야 실행된다.
 2. [GPU 검증 스크립트](../scripts/run-gpu-verification.ps1)의 `-ListNvencTests`와 `-ListAmfTests`가 반환하는 전체 이름의 합집합을 `--exact --skip`으로 제외한다. `#[ignore]` 4건은 필터에 넣지 않고 실제 무시된 이름을 확인한다.
 3. `workflow_dispatch`에서 `run_gpu_e2e=true`와 러너에 맞는 `gpu_backend`를 선택한다. `cuda`는 `-RunNvencSuite`와 `-RunRealLama`, `rocm`은 `-RunAmfSuite`와 `-RunRealLamaRocm`을 실행한다. [GPU 검증 절차](GPU-VERIFICATION.md)에 따라 인코딩과 추론 결과를 따로 기록한다.
 
@@ -63,8 +63,8 @@ cargo test --workspace --locked -- --exact --show-output @skip
 
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
-| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L747) | 통합 | 1 | `m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread` |
-| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L918) | 계약 | 1 | `pending_and_failed_startup_reject_runtime_commands` |
+| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L854) | 통합 | 1 | `m1_submit_job_runs_cancels_and_completes_from_non_tokio_thread` |
+| [lib.rs](../apps/desktop/src-tauri/src/lib.rs#L1025) | 계약 | 1 | `pending_and_failed_startup_reject_runtime_commands` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L321) | 단위 | 1 | `completion_and_cancellation_commit_once` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L390) | 단위 | 1 | `list_active_restores_running_and_cancelling_snapshots` |
 | [operations.rs](../apps/desktop/src-tauri/src/operations.rs#L364) | 단위 | 1 | `preview_reserves_all_engines_and_gpu` |
@@ -74,8 +74,8 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L71) | 단위 | 1 | `portable_file_selects_data_beside_exe` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L82) | 단위 | 1 | `missing_or_directory_marker_uses_default_data_dir` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L99) | 단위 | 1 | `finds_engines_beside_exe` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2150) | 단위 | 1 | `detect_hardware_tier_returns_presets_and_safe_fallback` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4264) | 단위 | 1 | `m4_detect_hardware_tier_returns_all_nine_video_engine_presets` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2210) | 단위 | 1 | `detect_hardware_tier_returns_presets_and_safe_fallback` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4328) | 단위 | 1 | `m4_detect_hardware_tier_returns_all_nine_video_engine_presets` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L120) | 계약 | 1 | `lists_thirteen_engines_and_registers_byob_sdk` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L613) | 계약 | 1 | `private_startup_removes_unverifiable_prepared_and_changed_sources` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L643) | 계약 | 1 | `private_rejects_missing_codec_and_blocks_unfinished_compound_parts` |
@@ -89,10 +89,10 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1696) | 계약 | 1 | `audit_major_preview_and_job_share_tier_params` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1759) | 계약 | 1 | `saved_models_apply_to_preview_and_job_without_changing_the_command` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1811) | 계약 | 1 | `new_stage_params_and_checkpoint_defaults` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3418) | 계약 | 1 | `m3b_translation_profile_and_keyring_secret_isolation_crud` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3538) | 계약 | 1 | `m3b_term_dictionary_crud` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3916) | 계약 | 1 | `m3b_major2_and_minor1_cow_keyring_swap_rollback_and_origin_guard` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4311) | 계약 | 1 | `m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3482) | 계약 | 1 | `m3b_translation_profile_and_keyring_secret_isolation_crud` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3602) | 계약 | 1 | `m3b_term_dictionary_crud` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3980) | 계약 | 1 | `m3b_major2_and_minor1_cow_keyring_swap_rollback_and_origin_guard` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4375) | 계약 | 1 | `m4_build_stage_specs_validates_diffusion_engines_and_4n_plus_1_batch_size` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L171) | 통합 | 1 | `probe_and_frame_extraction_return_png_data_url_without_disk_cache` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L296) | 통합 | 1 | `major_1_cancel_job_terminates_engine_and_reports_cancelled_with_zero_outputs` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L387) | 통합 | 1 | `major_3_progress_events_drain_before_terminal_state_and_never_revert` |
@@ -105,21 +105,22 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1234) | 통합 | 1 | `private_resume_forwards_checkpoint_and_cleans_after_publication` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1240) | 통합 | 1 | `private_missing_audio_retains_restored_video_for_encode_only_retry` |
 | [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1871) | 통합 | 1 | `preview_and_supervisor_use_updated_tools_without_path` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1974) | 통합 | 1 | `preview_applies_clip_once_and_runs_both_stages` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2202) | 통합 | 1 | `multistage_submit_job_runs_default_and_custom_stage_orders` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2410) | 통합 | 1 | `resume_job_skips_completed_stage_one_and_drains_progress` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2414) | 통합 | 1 | `resume_reuses_nvenc_checkpoint` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2689) | 통합 | 1 | `major_1_app_runtime_concurrent_double_resume_prevents_state_corruption_and_keeps_cancel_working` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2884) | 통합 | 1 | `minor_1_hardware_tier_presets_apply_when_stage_params_omitted` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3010) | 통합 | 1 | `minor_2_restart_resume_preserves_original_nvenc_codec` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3218) | 통합 | 1 | `minor_4_list_jobs_preserves_deterministic_newest_first_order` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3572) | 통합 | 1 | `m3b_submit_job_video_stt_dual_translation_soft_mux_and_untranslated_warning` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3766) | 통합 | 1 | `m3b_submit_job_private_mode_blocks_remote_without_approval` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4087) | 통합 | 1 | `m3b_major1_app_runtime_resume_rejects_video_plus_subtitle_job_and_preserves_checkpoint` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4499) | 통합 | 1 | `m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2` |
-| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4634) | 계약 | 1 | `update_reservation_excludes_work_and_power` |
-| [tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2041) | 통합 | 1 | `startup_has_one_deadline_even_if_the_driver_never_answers` |
-| [tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2064) | 통합 | 1 | `late_device_and_replaced_ffmpeg_refresh_the_job_backends` |
+| [tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L1974) | 통합 | 1 | `preview_and_job_use_the_same_requested_upscale_output` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2034) | 통합 | 1 | `preview_applies_clip_once_and_runs_both_stages` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2262) | 통합 | 1 | `multistage_submit_job_runs_default_and_custom_stage_orders` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2472) | 통합 | 1 | `resume_job_skips_completed_stage_one_and_drains_progress` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2476) | 통합 | 1 | `resume_reuses_nvenc_checkpoint` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2752) | 통합 | 1 | `major_1_app_runtime_concurrent_double_resume_prevents_state_corruption_and_keeps_cancel_working` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2947) | 통합 | 1 | `minor_1_hardware_tier_presets_apply_when_stage_params_omitted` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3074) | 통합 | 1 | `minor_2_restart_resume_preserves_original_nvenc_codec` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3282) | 통합 | 1 | `minor_4_list_jobs_preserves_deterministic_newest_first_order` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3636) | 통합 | 1 | `m3b_submit_job_video_stt_dual_translation_soft_mux_and_untranslated_warning` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L3830) | 통합 | 1 | `m3b_submit_job_private_mode_blocks_remote_without_approval` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4151) | 통합 | 1 | `m3b_major1_app_runtime_resume_rejects_video_plus_subtitle_job_and_preserves_checkpoint` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4566) | 통합 | 1 | `m4_submit_job_dry_run_e2e_diffueraser_ltx_seedvr2` |
+| [runtime/tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L4702) | 계약 | 1 | `update_reservation_excludes_work_and_power` |
+| [tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2101) | 통합 | 1 | `startup_has_one_deadline_even_if_the_driver_never_answers` |
+| [tests.rs](../apps/desktop/src-tauri/src/runtime/tests.rs#L2124) | 통합 | 1 | `late_device_and_replaced_ffmpeg_refresh_the_job_backends` |
 
 ### `apps/desktop/src-tauri/tests/`
 
@@ -180,6 +181,10 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L325) | 계약 | 1 | `Private mode is synchronized by the app even when engine settings are unmounted` |
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L336) | 계약 | 1 | `Install dialog and cards show the effective source and lock environment overrides` |
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L53) | 통합 | 1 | `Preferences survive reload and reject corrupt storage` |
+| [upscaleOutput.test.ts](../apps/desktop/src/lib/__tests__/upscaleOutput.test.ts#L8) | 단위 | 1 | `multipliers keep per-file sizing and expose the native AI pass` |
+| [upscaleOutput.test.ts](../apps/desktop/src/lib/__tests__/upscaleOutput.test.ts#L24) | 단위 | 1 | `custom dimensions select the smallest model covering both axes` |
+| [upscaleOutput.test.ts](../apps/desktop/src/lib/__tests__/upscaleOutput.test.ts#L40) | 단위 | 1 | `editing either dimension preserves the source aspect ratio until unlocked` |
+| [upscaleOutput.test.ts](../apps/desktop/src/lib/__tests__/upscaleOutput.test.ts#L47) | 단위 | 1 | `invalid, incomplete and oversized custom resolutions surface a validation error` |
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L227) | 통합 | 1 | `private output edits and picker results never reach saved preferences` |
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L261) | 통합 | 1 | `queue power requires a live subscription and displays a cancellable reservation without a tick` |
 | [utilities.test.ts](../apps/desktop/src/lib/__tests__/utilities.test.ts#L283) | 통합 | 1 | `a late power response cannot revive an already cancelled countdown` |
@@ -326,8 +331,9 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | 파일 | 계층 | 건수 | 테스트 |
 | --- | --- | ---: | --- |
 | [lib.rs](../crates/runtime/src/lib.rs#L15) | 통합 | 1 | `background_children_have_no_console_window` |
-| [pipeline.rs](../crates/runtime/src/pipeline.rs#L1352) | 단위 | 1 | `minor_2_mask_regions_enforce_normalized_fit_bounds` |
-| [pipeline.rs](../crates/runtime/src/pipeline.rs#L1337) | 계약 | 1 | `stt_devices_round_trip_to_both_adapters` |
+| [pipeline.rs](../crates/runtime/src/pipeline.rs#L1466) | 단위 | 1 | `minor_2_mask_regions_enforce_normalized_fit_bounds` |
+| [pipeline.rs](../crates/runtime/src/pipeline.rs#L1417) | 계약 | 1 | `upscale_output_survives_defaults_and_constrains_the_checkpoint` |
+| [pipeline.rs](../crates/runtime/src/pipeline.rs#L1451) | 계약 | 1 | `stt_devices_round_trip_to_both_adapters` |
 | [power.rs](../crates/runtime/src/power.rs#L164) | 단위 | 1 | `countdown_executes_once_at_zero` |
 | [power.rs](../crates/runtime/src/power.rs#L181) | 단위 | 1 | `cancellation_including_zero_prevents_execution` |
 | [power.rs](../crates/runtime/src/power.rs#L133) | 계약 | 1 | `sleep_uses_native_boolean_abi_and_reports_os_error` |
@@ -474,21 +480,22 @@ cargo test --workspace --locked -- --exact --show-output @skip
 | [stt_whisperx_smoke.rs](../crates/runtime/tests/stt_whisperx_smoke.rs#L276) | 통합 | 1 | `cancel_stops_dry_run_and_removes_partial_output` |
 | [stt_whisperx_smoke.rs](../crates/runtime/tests/stt_whisperx_smoke.rs#L323) | 통합 | 1 | `non_dry_run_reports_model_missing_or_unsupported_when_uninstalled` |
 | [upscale_flashvsr_smoke.rs](../crates/runtime/tests/upscale_flashvsr_smoke.rs#L86) | 통합 | 1 | `dry_run_emits_progress_and_result_with_decodable_video` |
-| [upscale_flashvsr_smoke.rs](../crates/runtime/tests/upscale_flashvsr_smoke.rs#L151) | 통합 | 1 | `invalid_options_and_offline_missing_models_fail_before_native_imports` |
-| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L526) | 계약 | 1 | `catalog_defaults_match_seedvr2_3b_and_7b_engines` |
+| [upscale_flashvsr_smoke.rs](../crates/runtime/tests/upscale_flashvsr_smoke.rs#L158) | 통합 | 1 | `invalid_options_and_offline_missing_models_fail_before_native_imports` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L528) | 계약 | 1 | `catalog_defaults_match_seedvr2_3b_and_7b_engines` |
 | [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L173) | 통합 | 1 | `rejects_non_4n_plus_1_batch_size_and_invalid_params` |
-| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L348) | 통합 | 1 | `dry_run_upscale_3b_and_7b_write_exact_2x_and_4x_outputs` |
-| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L397) | 통합 | 1 | `dry_run_upscale_honours_clip_range` |
-| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L425) | 통합 | 1 | `cancel_stops_batch_loop_and_removes_partial_output` |
-| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L475) | 통합 | 1 | `missing_or_corrupt_weights_are_rejected_before_imports` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L348) | 통합 | 1 | `dry_run_upscale_3b_and_7b_write_exact_output_sizes` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L399) | 통합 | 1 | `dry_run_upscale_honours_clip_range` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L427) | 통합 | 1 | `cancel_stops_batch_loop_and_removes_partial_output` |
+| [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L477) | 통합 | 1 | `missing_or_corrupt_weights_are_rejected_before_imports` |
 | [upscale_seedvr2_smoke.rs](../crates/runtime/tests/upscale_seedvr2_smoke.rs#L293) | 통합 | 1 | `native_worker_exit_restarts_once_in_a_clean_directory` |
-| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L374) | 계약 | 1 | `catalog_defaults_match_tspan_engine` |
+| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L472) | 계약 | 1 | `catalog_defaults_match_tspan_engine` |
 | [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L162) | 통합 | 1 | `invalid_payloads_are_rejected_with_invalid_input` |
-| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L223) | 통합 | 1 | `dry_run_upscale_writes_exact_2x_and_4x_ffv1_and_mp4_with_progress` |
-| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L264) | 통합 | 1 | `dry_run_upscale_honours_clip_range` |
-| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L285) | 통합 | 1 | `cancel_stops_the_frame_loop_and_removes_the_partial_output` |
-| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L334) | 통합 | 1 | `missing_model_weights_reports_model_missing` |
-| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L393) | 통합 | 1 | `default_weight_download_respects_private_mode_and_allow_download_false` |
+| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L238) | 통합 | 1 | `dry_run_upscale_writes_exact_2x_and_4x_ffv1_and_mp4_with_progress` |
+| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L279) | 통합 | 1 | `lanczos_resizes_the_whole_native_frame_and_never_enlarges_it` |
+| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L362) | 통합 | 1 | `dry_run_upscale_honours_clip_range` |
+| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L383) | 통합 | 1 | `cancel_stops_the_frame_loop_and_removes_the_partial_output` |
+| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L432) | 통합 | 1 | `missing_model_weights_reports_model_missing` |
+| [upscale_tspan_smoke.rs](../crates/runtime/tests/upscale_tspan_smoke.rs#L491) | 통합 | 1 | `default_weight_download_respects_private_mode_and_allow_download_false` |
 | [v121_lifecycle_regressions.rs](../crates/runtime/tests/v121_lifecycle_regressions.rs#L124) | 통합 | 1 | `duplicate_result_and_nonzero_exit_never_commit_a_checkpoint` |
 | [v121_lifecycle_regressions.rs](../crates/runtime/tests/v121_lifecycle_regressions.rs#L161) | 통합 | 1 | `retired_results_before_and_after_current_result_never_replace_it` |
 | [v121_lifecycle_regressions.rs](../crates/runtime/tests/v121_lifecycle_regressions.rs#L192) | 통합 | 1 | `private_partial_write_is_removed_on_crash_and_cancel` |

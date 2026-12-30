@@ -84,6 +84,24 @@ This directory holds SQLite data, engine environments, working files and private
 
 The app passes the absolute data directory to engine processes as `HINOMO_DATA_DIR`, but external Python libraries such as Hugging Face and Torch may use their own default cache directories.
 
+### Inspecting and clearing intermediate files
+
+After a regular job fails or is interrupted, select **Preview** on a saved stage in **Job Queue** or **Intermediate files**. Play the video or move the slider to inspect a specific point without resuming the job.
+
+Playback is silent and limited to 1,024 pixels on the longer side. Pause to load the frame at the saved resolution. Preview leaves the intermediate file unchanged. To keep a copy, use **Open folder** and copy the file outside the workspace.
+
+- **Delete file** permanently removes the confirmed intermediate file. The source, final outputs and job history remain. Resuming starts from the first missing stage.
+- **Intermediate files** shows individual sizes and the total, with a bulk delete option for the listed files. Active jobs and private sessions are excluded.
+- **Auto-delete on startup** defaults to **Keep indefinitely**. Choose 7 or 30 days to clear eligible files on subsequent launches based on their last modification time. This also applies to existing files.
+
+### Job history and outputs
+
+- In **Job Queue**, click **×** at the top right of a finished job to remove its history. **Don’t show this again** only skips prompts for individual jobs without intermediate files. Shift-click **×** to show the prompt again.
+- The **trash** button next to Refresh clears completed, failed, interrupted and cancelled jobs after confirmation. Running and queued jobs stay in the queue. Clearing all history always requires confirmation.
+- For both individual and bulk removal, the dialog shows the count and size of linked intermediate files, if any. It keeps them by default. **Also delete intermediate files** permanently deletes only files linked to the selected jobs. Files kept from previous history removals remain available in **Intermediate files**.
+- Removing history disables resume and removes the corresponding entries from **Output Artifacts**. Source and output files stay on disk.
+- Use **Open File** to open a completed video or subtitle in the default app, or **Open Folder** to see its location. Both actions are available in **Job Queue** and **Output Artifacts**.
+
 ## Architecture
 
 The frontend submits jobs through asynchronous Tauri commands. The scheduler controls GPU access and supervises isolated engine processes. The media layer handles decoding and export.
