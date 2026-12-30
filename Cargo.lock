@@ -1377,6 +1377,7 @@ version = "1.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "dunce",
  "hinomo-core",
  "hinomo-media",
  "hinomo-runtime",
@@ -1390,6 +1391,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

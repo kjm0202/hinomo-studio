@@ -12,6 +12,20 @@ export type VideoStage =
 
 export type StageOrder = VideoStage[];
 
+export interface CheckpointFile {
+  job_id: string;
+  source_name: string;
+  stage: VideoStage;
+  path: string;
+  bytes: number;
+  modified_ms: number;
+}
+
+export interface JobStorage {
+  files: CheckpointFile[];
+  retention_days: number;
+}
+
 export type HardwareTier =
   | "below8_gb"
   | "gb8"
